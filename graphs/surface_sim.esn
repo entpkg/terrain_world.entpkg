@@ -1,0 +1,54 @@
+//! Drop-In Living Surface Physics Sub-Graph (`terrain_world.entpkg`):
+//!   - Rolling texel-snapped `256x256` (`Grid<Vec4 as f16>`) real-time physical interaction field tracking ANY actor
+//!     across ANY world size (`64m .. 16km+`) with ZERO scrolling blur!
+//!   - Combines:
+//!       * 2D Shallow-Water Wave PDE (`h_cur, h_prev`) with terrain-coupled shoreline reflection, V-wakes & splash rings
+//!       * Persistent ground footprints & roll/landing trenches (`track`) that slowly heal in the wind
+//!       * Transient splash foam & wet wading wake (`foam`)
+//!   - Sample in shaders via `tw_sample_water_sim(sim, state, xz)` & `tw_sample_ground_tracks(sim, state, xz)`!
+use "../kernels/";
+
+input actor: Rows<SurfaceActor>;
+input cmap: Grid<Vec4>;
+
+param world_half: Float = 1500.0;
+param water_level: Float = 0.0;
+param extent_m: Float = 24.0;
+param res: Int = 256;
+param wave_speed2: Float = 0.23;
+param wave_damp: Float = 0.982;
+param track_decay: Float = 0.9994;
+param foam_decay: Float = 0.958;
+
+node state0: terrain_world.surface_sim_start@1 {
+    extent_m = extent_m;
+    res = res;
+    domain = 1;
+}
+node state: terrain_world.surface_sim_state_step@1 {
+    previous <~ state.result from state0.result;
+    actor_in <- actor;
+    extent_m = extent_m;
+    res = res;
+    domain = 1;
+}
+
+node grid0: terrain_world.surface_sim_init@1 {
+    domain = vec2(res, res);
+}
+node sim: terrain_world.surface_sim_step@1 {
+    prev_grid <~ sim.result from grid0.result;
+    sim_state <- state.result;
+    actor_in <- actor;
+    cmap <- cmap;
+    world_half = world_half;
+    water_level = water_level;
+    wave_speed2 = wave_speed2;
+    wave_damp = wave_damp;
+    track_decay = track_decay;
+    foam_decay = foam_decay;
+    domain = vec2(res, res);
+}
+
+output sim <- sim.result;
+output state <- state.result;

@@ -1,0 +1,6 @@
+scene surface_sim_smoke.esn
+window 256 256 1.0
+frame 0.0 to 2.0 every 0.05
+expect surf.state[0].extent_m = 16.0
+expect surf.state[0].reset = 0
+expect pic.result[0].w = 1.0

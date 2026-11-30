@@ -46,6 +46,7 @@ Every erosion kernel, Lipschitz normalizer, conservative pyramid radius (`r_near
 
 - **`graphs/erode_and_build.esn`**: Wire ANY custom raw world map `raw_map: Grid<Vec4>` (`height_m, mat_blend, init_flow, biome_pack`) + `world_half` -> outputs `cmap`, `cmap_geo`, `cmap_hi`, and `spec`.
 - **`graphs/generate_world.esn`**: One-node scale-invariant multi-biome world synthesizer (`biome = 0` Desert Canyon, `1` Alpine Range, `2` Volcanic Archipelago Island, `3` Karst Limestone Basin).
+- **`graphs/surface_sim.esn`**: Living World Surface Physics (`256×256` texel-snapped rolling `Grid<Vec4 as f16>` around any actor across any world size) combining a real terrain-coupled 2D Shallow-Water Wave PDE (shoreline reflection, V-wakes, splash rings), persistent alternating boot footprints & roll trenches that slowly heal in the wind, and transient splash foam (`tw_sample_water_sim` & `tw_sample_ground_tracks`).
 
 ### 4. Exact Ray-Tracing, Shadows & Horizon Helpers (`kernels/terrain_trace.ent`)
 

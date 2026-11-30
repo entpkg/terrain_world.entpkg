@@ -8,7 +8,9 @@
 //!      provable Mean-Value-Theorem 3D Euclidean lower bounds automatically scaled to any `world_half` & resolution
 //!   4. Provably conservative quarter-res cone pre-pass, full-res `loop 128` + 5-step binary bisection ray-march,
 //!      soft penumbra sun shadows & 100% seamless atmospheric horizon dissolve (`terrain_trace.ent`)
-//!   5. Drop-in sub-graphs: `graphs/erode_and_build.esn` (bring any custom heightmap) & `graphs/generate_world.esn`.
+//!   5. Living World Surface Physics (`terrain_surface_sim.ent`, `graphs/surface_sim.esn`): texel-snapped rolling
+//!      2D shallow-water wave PDE (shoreline reflection, V-wakes, splash rings) + persistent ground footprints & trails
+//!   6. Drop-in sub-graphs: `graphs/erode_and_build.esn`, `graphs/generate_world.esn`, and `graphs/surface_sim.esn`.
 package terrain_world@1 { language = 1; ir = 1; }
 
 use "random.entpkg";

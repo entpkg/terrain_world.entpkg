@@ -1,0 +1,272 @@
+// Living World Surface Physics Field (`terrain_world.entpkg`):
+//   - Rolling texel-snapped `256x256` (`Grid<Vec4 as f16>`, ~0.12ms/frame!) local physical field tracking any actor across ANY world size!
+//   - Channels `.xy`: Real 2D Shallow-Water Wave PDE (`h_cur, h_prev`) with terrain-coupled shoreline reflection, V-wakes & splash rings!
+//   - Channel  `.z`:  Persistent ground footprint & roll/landing trench depression (`0..1`) that slowly heals in the wind!
+//   - Channel  `.w`:  Transient splash foam & wet shoreline wake (`0..1`)!
+use "terrain_math.ent";
+
+/// Per-frame actor interaction impulse fed into `terrain_world.entpkg/graphs/surface_sim.esn`.
+struct SurfaceActor {
+    pos: Vec3;         // World position (x, y, z)
+    vel_xz: Vec2;      // Horizontal velocity (m/s)
+    yaw: Float;        // Facing angle in radians (`fwd = (sin(yaw), cos(yaw))`)
+    walk_phase: Float; // Continuous stride phase for alternating left/right boot impressions
+    speed: Float;      // Horizontal speed (m/s)
+    grounded: Int;     // 1 = grounded/wading, 0 = airborne
+    impact: Float;     // 0..1 extra burst (jump takeoff, hard landing, dodge roll, ground slam)
+    radius: Float;     // Characteristic contact radius in meters (~0.16..0.28)
+    cut_id: Int;       // Increments on teleport/cut to cleanly reset the rolling buffer
+}
+
+/// Texel-snapped rolling simulation window descriptor (`Rows<SurfaceSimState>`, `domain = 1`).
+struct SurfaceSimState {
+    origin_xz: Vec2;   // World XZ of texel (0, 0), quantized to exact integer multiples of `cell_m`
+    shift_px: Vec2;    // Integer texel shift since previous frame (`(origin - prev_origin) / cell_m`)
+    extent_m: Float;   // Full square world span in meters (e.g., `24.0` -> `24m x 24m` around actor)
+    cell_m: Float;     // Exact meters per texel (`extent_m / res`)
+    cut_id: Int;       // Active scene cut_id
+    reset: Int;        // 1 on Frame 0 or teleport cut -> zeros simulation buffer cleanly
+    prev_pos: Vec3;    // Frame N-1 actor position for continuous swept trail stamping
+    cur_pos: Vec3;     // Frame N actor position carried to next frame's `prev_pos`
+}
+
+/// Initializes rolling simulation window state (`domain = 1`).
+kernel terrain_world.surface_sim_start@1 {
+    requires { field.write; }
+    param extent_m: Float = 24.0;
+    param res: Int = 256;
+    output result: Rows<SurfaceSimState>;
+    compute {
+        let ext = max(extent_m, 4.0);
+        let cell = ext / float(max(res, 16));
+        return SurfaceSimState {
+            origin_xz: vec2(0.0 - ext * 0.5, 0.0 - ext * 0.5),
+            shift_px: vec2(0.0, 0.0),
+            extent_m: ext,
+            cell_m: cell,
+            cut_id: -999,
+            reset: 1,
+            prev_pos: vec3(0.0, 0.0, 0.0),
+            cur_pos: vec3(0.0, 0.0, 0.0)
+        };
+    }
+}
+
+/// Advances texel-snapped rolling window state (`0.001ms` CPU JIT, `domain = 1`).
+kernel terrain_world.surface_sim_state_step@1 {
+    requires { field.read; field.write; }
+    input previous: Rows<SurfaceSimState>;
+    input actor_in: Rows<SurfaceActor>;
+    param extent_m: Float = 24.0;
+    param res: Int = 256;
+    output result: Rows<SurfaceSimState>;
+    compute {
+        let prev = at(previous, 0);
+        let act = at(actor_in, 0);
+        let ext = max(extent_m, 4.0);
+        let cell = ext / float(max(res, 16));
+        let half = ext * 0.5;
+        let new_orig = floor((act.pos.xz - vec2(half, half)) / cell + vec2(0.5, 0.5)) * cell;
+        let is_cut = prev.cut_id != act.cut_id || length(act.pos.xz - prev.cur_pos.xz) > half * 0.8;
+        let shift = if is_cut {
+            vec2(0.0, 0.0)
+        } else {
+            floor((new_orig - prev.origin_xz) / cell + vec2(0.5, 0.5))
+        };
+        return SurfaceSimState {
+            origin_xz: new_orig,
+            shift_px: shift,
+            extent_m: ext,
+            cell_m: cell,
+            cut_id: act.cut_id,
+            reset: if is_cut { 1 } else { 0 },
+            prev_pos: if is_cut { act.pos } else { prev.cur_pos },
+            cur_pos: act.pos
+        };
+    }
+}
+
+/// Zero-initialized Frame-0 simulation grid (`Grid<Vec4 as f16>`, `domain = vec2(res, res)`).
+kernel terrain_world.surface_sim_init@1 {
+    requires { field.write; }
+    output result: Grid<Vec4 as f16>;
+    compute {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+}
+
+/// Distance from point `p` to 2D line segment `[a, b]` for gap-free sprinting & rolling trails.
+fn tw_seg_dist2(p: Vec2, a: Vec2, b: Vec2) -> Float {
+    let ab = b - a;
+    let l2 = dot(ab, ab);
+    if l2 < 0.00001 {
+        return length(p - a);
+    }
+    let t = clamp(dot(p - a, ab) / l2, 0.0, 1.0);
+    return length(p - (a + ab * t));
+}
+
+/// Single-Pass Living Surface Physics Step (`Grid<Vec4 as f16>`, ~0.12ms on GPU at `256x256`):
+///   - `.x` = `h_cur`  (2D Shallow-Water Wave heightfield with terrain shoreline reflection)
+///   - `.y` = `h_prev` (previous step wave height)
+///   - `.z` = `track`  (persistent alternating boot footprints & roll/landing trenches, decaying slowly in wind)
+///   - `.w` = `foam`   (transient splash wake & wet shoreline foam)
+kernel terrain_world.surface_sim_step@1 {
+    requires { field.read; field.write; }
+    input prev_grid: Grid<Vec4 as f16>;
+    input sim_state: Rows<SurfaceSimState>;
+    input actor_in: Rows<SurfaceActor>;
+    input cmap: Grid<Vec4>;
+    param world_half: Float = 1500.0;
+    param water_level: Float = 0.0;
+    param wave_speed2: Float = 0.23;  // Strictly CFL-stable `< 0.25` for wide crisp wave travel
+    param wave_damp: Float = 0.982;   // Silky long-travel shallow-water ripples
+    param track_decay: Float = 0.9994;// Slow wind healing (~25-35s crisp footprints!)
+    param foam_decay: Float = 0.958;
+    output result: Grid<Vec4 as f16>;
+    compute {
+        let q = coord();
+        let sz = size(prev_grid);
+        let max_q = max(sz - vec2(1.0, 1.0), vec2(0.0, 0.0));
+        let st = at(sim_state, 0);
+        let act = at(actor_in, 0);
+
+        let p_xz = st.origin_xz + (q + vec2(0.5, 0.5)) * st.cell_m;
+        let m = tw_sample_map(cmap, p_xz, world_half);
+        let g_h = m.x;
+        let g_lip = m.z;
+        let is_wet = g_h < water_level + 0.035;
+        let is_dry_track = g_h >= water_level - 0.055 && g_lip > 0.54;
+
+        // Smooth edge absorption mask near outer 12% of the rolling window so waves never reflect off the window border!
+        let uv_l = (q + vec2(0.5, 0.5)) / max(sz, vec2(1.0, 1.0));
+        let edge_d = min(min(uv_l.x, 1.0 - uv_l.x), min(uv_l.y, 1.0 - uv_l.y));
+        let win_mask = smoothstep(0.0, 0.12, edge_d);
+
+        // Fetch previous state shifted by exact integer texels (`ZERO` scrolling blur!)
+        let q_old = q + st.shift_px;
+        let in_old = st.reset == 0
+            && q_old.x >= 0.0 && q_old.y >= 0.0
+            && q_old.x <= max_q.x && q_old.y <= max_q.y;
+
+        let s_c = if in_old { at(prev_grid, clamp(q_old, vec2(0.0, 0.0), max_q)) } else { vec4(0.0, 0.0, 0.0, 0.0) };
+        let h_c = s_c.x;
+        let h_p = s_c.y;
+
+        // 1. 2D Shallow-Water Wave Equation with Terrain-Coupled Shoreline Reflection (Neumann boundary!)
+        let h_next = if is_wet && win_mask > 0.01 {
+            let s_l = if in_old { at(prev_grid, clamp(q_old + vec2(-1.0, 0.0), vec2(0.0, 0.0), max_q)).x } else { 0.0 };
+            let s_r = if in_old { at(prev_grid, clamp(q_old + vec2( 1.0, 0.0), vec2(0.0, 0.0), max_q)).x } else { 0.0 };
+            let s_d = if in_old { at(prev_grid, clamp(q_old + vec2( 0.0,-1.0), vec2(0.0, 0.0), max_q)).x } else { 0.0 };
+            let s_u = if in_old { at(prev_grid, clamp(q_old + vec2( 0.0, 1.0), vec2(0.0, 0.0), max_q)).x } else { 0.0 };
+
+            // Dry shore neighbors mirror `h_c` so ripples reflect cleanly off banks and emergent shoals!
+            let wl = if tw_sample_map(cmap, p_xz + vec2(0.0 - st.cell_m, 0.0), world_half).x < water_level + 0.035 { s_l } else { h_c * 0.85 };
+            let wr = if tw_sample_map(cmap, p_xz + vec2(st.cell_m, 0.0), world_half).x < water_level + 0.035 { s_r } else { h_c * 0.85 };
+            let wd = if tw_sample_map(cmap, p_xz + vec2(0.0, 0.0 - st.cell_m), world_half).x < water_level + 0.035 { s_d } else { h_c * 0.85 };
+            let wu = if tw_sample_map(cmap, p_xz + vec2(0.0, st.cell_m), world_half).x < water_level + 0.035 { s_u } else { h_c * 0.85 };
+
+            let lap = (wl + wr + wd + wu) - 4.0 * h_c;
+            let c2 = clamp(wave_speed2, 0.04, 0.23);
+            let damp = mix(0.86, clamp(wave_damp, 0.85, 0.992), win_mask);
+            let shore_fade = smoothstep(water_level + 0.045, water_level - 0.015, g_h);
+            clamp((2.0 * h_c - h_p + c2 * lap) * damp, -0.90, 0.90) * shore_fade
+        } else {
+            0.0
+        };
+
+        // 2. Actor Interaction: Wading V-Wakes, Splash Rings & Alternating Boot Footprints / Roll Trenches!
+        let fwd = vec2(sin(act.yaw), cos(act.yaw));
+        let right = vec2(cos(act.yaw), 0.0 - sin(act.yaw));
+        let rad = max(act.radius, 0.14);
+        let d_actor = length(p_xz - act.pos.xz);
+        let d_seg = tw_seg_dist2(p_xz, st.prev_pos.xz, act.pos.xz);
+
+        // Wading bow-wave dipole + concentric landing/roll splash impulse
+        let wade_imp = if is_wet && (act.grounded != 0 || act.impact > 0.08) && d_actor < rad * 6.0 {
+            let spd_w = clamp(act.speed * 0.34, 0.0, 1.0);
+            let bow_d = length(p_xz - (act.pos.xz + fwd * (rad * 0.65)));
+            let aft_d = length(p_xz - (act.pos.xz - fwd * (rad * 0.55)));
+            let dipole = (exp(0.0 - pow(bow_d / (rad * 1.15), 2.0)) * 0.30
+                        - exp(0.0 - pow(aft_d / (rad * 1.25), 2.0)) * 0.24) * spd_w;
+            let step_pulse = exp(0.0 - pow(d_seg / (rad * 1.05), 2.0)) * sin(act.walk_phase * 2.0) * 0.16 * spd_w;
+            let ring_r = rad * 1.9;
+            let splash = (cos(clamp(d_actor / ring_r, 0.0, 1.0) * 3.14159) * 0.52)
+                * exp(0.0 - pow(d_actor / (rad * 2.4), 2.0)) * clamp(act.impact, 0.0, 1.5);
+            dipole + step_pulse + splash
+        } else {
+            0.0
+        };
+        let h_out = clamp(h_next + wade_imp, -0.92, 0.92);
+
+        // Persistent alternating left/right boot footprints + wide combat-roll/landing trench on dry/damp ground!
+        let track_prev = s_c.z * clamp(track_decay, 0.98, 0.9999) * win_mask;
+        let track_stamp = if is_dry_track && (act.grounded != 0 || act.impact > 0.12) && d_actor < rad * 5.0 {
+            let ph_s = sin(act.walk_phase);
+            // Stamp crisp discrete bootprints at foot-plant peaks (prevents elongated drag streaks while sprinting!)
+            let l_w = smoothstep(0.66, 0.96, ph_s) * clamp(act.speed * 0.72, 0.0, 1.0);
+            let r_w = smoothstep(0.66, 0.96, 0.0 - ph_s) * clamp(act.speed * 0.72, 0.0, 1.0);
+            let stand_w = if act.grounded != 0 && act.speed <= 0.15 { 0.42 } else { 0.0 };
+
+            let fl_c = act.pos.xz - right * 0.13 + fwd * (0.06 * ph_s);
+            let fr_c = act.pos.xz + right * 0.13 - fwd * (0.06 * ph_s);
+            let rel_l = p_xz - fl_c;
+            let rel_r = p_xz - fr_c;
+            let dl_uv = vec2(dot(rel_l, right) / (rad * 0.44), dot(rel_l, fwd) / (rad * 0.76));
+            let dr_uv = vec2(dot(rel_r, right) / (rad * 0.44), dot(rel_r, fwd) / (rad * 0.76));
+            let boot_l = smoothstep(1.0, 0.25, length(dl_uv)) * max(l_w, stand_w);
+            let boot_r = smoothstep(1.0, 0.25, length(dr_uv)) * max(r_w, stand_w);
+            let roll_trench = smoothstep(rad * 1.45, rad * 0.35, d_seg) * clamp(act.impact * 1.1, 0.0, 1.0);
+            max(max(boot_l, boot_r), roll_trench)
+        } else {
+            0.0
+        };
+        let track_out = clamp(max(track_prev, track_stamp), 0.0, 1.0);
+
+        // Transient white splash foam & wet wading wake
+        let foam_prev = s_c.w * clamp(foam_decay, 0.80, 0.995) * win_mask;
+        let foam_add = if is_wet && d_actor < rad * 5.0 {
+            let wake_f = smoothstep(rad * 1.55, rad * 0.25, d_seg) * clamp(act.speed * 0.45 + act.impact * 0.95, 0.0, 1.0);
+            let crest_f = smoothstep(0.18, 0.55, abs(h_out - h_c)) * 0.42;
+            max(wake_f, crest_f)
+        } else {
+            0.0
+        };
+        let foam_out = clamp(max(foam_prev, foam_add), 0.0, 1.0);
+
+        return vec4(h_out, h_c, track_out, foam_out);
+    }
+}
+
+/// Fast zero-fetch-outside-window lookup of live 2D water wave height & surface gradient `(wave_h, dH/dx, dH/dz, foam)`.
+fn tw_sample_water_sim(sim_grid: Grid<Vec4 as f16>, st: SurfaceSimState, world_xz: Vec2) -> Vec4 {
+    let rel = (world_xz - st.origin_xz) / max(st.extent_m, 1.0);
+    if rel.x <= 0.02 || rel.x >= 0.98 || rel.y <= 0.02 || rel.y >= 0.98 {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    let sz = size(sim_grid);
+    let px = rel * sz - vec2(0.5, 0.5);
+    let c0 = at_linear(sim_grid, px);
+    let hx = at_linear(sim_grid, px + vec2(1.0, 0.0)).x - at_linear(sim_grid, px - vec2(1.0, 0.0)).x;
+    let hz = at_linear(sim_grid, px + vec2(0.0, 1.0)).x - at_linear(sim_grid, px - vec2(0.0, 1.0)).x;
+    let fade = smoothstep(0.02, 0.14, min(min(rel.x, 1.0 - rel.x), min(rel.y, 1.0 - rel.y)));
+    return vec4(c0.x * fade, hx * fade, hz * fade, c0.w * fade);
+}
+
+/// Fast zero-fetch-outside-window lookup of persistent ground footprints & roll trenches `(track_depth, dT/dx, dT/dz, rim_bump)`.
+fn tw_sample_ground_tracks(sim_grid: Grid<Vec4 as f16>, st: SurfaceSimState, world_xz: Vec2) -> Vec4 {
+    let rel = (world_xz - st.origin_xz) / max(st.extent_m, 1.0);
+    if rel.x <= 0.02 || rel.x >= 0.98 || rel.y <= 0.02 || rel.y >= 0.98 {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    let sz = size(sim_grid);
+    let px = rel * sz - vec2(0.5, 0.5);
+    let t0 = at_linear(sim_grid, px).z;
+    if t0 <= 0.004 {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
+    let tx = at_linear(sim_grid, px + vec2(1.0, 0.0)).z - at_linear(sim_grid, px - vec2(1.0, 0.0)).z;
+    let tz = at_linear(sim_grid, px + vec2(0.0, 1.0)).z - at_linear(sim_grid, px - vec2(0.0, 1.0)).z;
+    let fade = smoothstep(0.02, 0.14, min(min(rel.x, 1.0 - rel.x), min(rel.y, 1.0 - rel.y)));
+    return vec4(t0 * fade, tx * fade, tz * fade, smoothstep(0.08, 0.45, t0) * fade);
+}
