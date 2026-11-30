@@ -1,0 +1,108 @@
+// Scale-Invariant World-Terrain Math, Geological Profiles & Map Sampling Helpers (`terrain_world.entpkg`).
+// Works identically for ANY world extent (`world_half` from 64m courtyards to 8,000m+ continents) and ANY map resolution!
+use "random.entpkg";
+
+/// Runtime world-scale descriptor produced once at Frame 0 (`0.000 ms/frame` runtime!).
+/// Encodes exact world bounds & provable Mean-Value-Theorem pyramid radii derived automatically from `world_half` & grid size.
+struct TerrainSpec {
+    world_half: Float;   // Half-extent in meters (`world_size = 2 * world_half`)
+    max_height: Float;   // Exact global max height + safety margin for instant sky early-out
+    min_height: Float;   // Safe global floor for instant underground early-out
+    water_level: Float;  // Reference water plane elevation (`0.0` default)
+    r_near: Float;       // Exact provably-safe radius of `cmap_hi.x/.z` (`2 * world_half / size(cmap_hi).x`)
+    r_far: Float;        // Exact provably-safe radius of `cmap_hi.y/.w` (`4 * r_near`)
+    cell_m: Float;       // Heightmap texel spacing in meters (`2 * world_half / size(cmap).x`)
+    max_trace: Float;    // Default horizon trace reach (`~1.42 * world_half`)
+}
+
+fn tw_safe_norm(v: Vec3, fallback: Vec3) -> Vec3 {
+    let l2 = dot(v, v);
+    return if l2 > 0.00000001 { v / sqrt(l2) } else { fallback };
+}
+
+fn tw_hash2(p: Vec2) -> Vec2 {
+    let q = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+    return fract(sin(q) * 43758.5453);
+}
+
+/// Normalized 2D value fBm strictly in `[0, 1]` with `octaves` in `1..5`.
+fn tw_nfbm2(p: Vec2, octaves: Int, seed: Int) -> Float {
+    let st = loop 5 with acc = vec4(0.0, 0.5, 1.0, 0.0) {
+        let k = index();
+        if k >= octaves {
+            acc
+        } else {
+            let v = value2(p * acc.z, seed + k * 29) * 0.5 + 0.5;
+            vec4(acc.x + v * acc.y, acc.y * 0.5, acc.z * 2.04, acc.w + acc.y)
+        }
+    };
+    return clamp(st.x / max(st.w, 0.0001), 0.0, 1.0);
+}
+
+/// Normalized 2D ridged multifractal strictly in `[0, 1]` for tectonic mountain crests & canyon ribs.
+fn tw_nridged2(p: Vec2, octaves: Int, seed: Int) -> Float {
+    let st = loop 5 with acc = vec4(0.0, 0.5, 1.0, 0.0) {
+        let k = index();
+        if k >= octaves {
+            acc
+        } else {
+            let r = 1.0 - abs(value2(p * acc.z, seed + k * 37));
+            let r2 = r * r;
+            vec4(acc.x + r2 * acc.y, acc.y * 0.52, acc.z * 2.08, acc.w + acc.y)
+        }
+    };
+    return clamp(st.x / max(st.w, 0.0001), 0.0, 1.0);
+}
+
+/// Monument-Valley / Danxia tabular mesa profile: concave talus apron -> sheer escarpment -> broken flat caprock crown.
+fn tw_mesa_profile(r: Float, tier1: Float, tier2: Float) -> Float {
+    let rc = clamp(r, 0.0, 1.0);
+    let apron = pow(rc, 1.85) * 0.22;
+    let cliff1 = smoothstep(0.16, 0.36, rc) * (0.44 * tier1);
+    let cliff2 = smoothstep(0.42, 0.62, rc) * (0.34 * tier2);
+    let crown = smoothstep(0.64, 0.96, rc) * 0.05;
+    return apron + cliff1 + cliff2 + crown;
+}
+
+/// Sharp glaciated alpine massif profile: broad moraine foot -> steep granite arêtes -> crisp pyramidal peaks.
+fn tw_alpine_profile(r: Float) -> Float {
+    let rc = clamp(r, 0.0, 1.0);
+    return pow(rc, 1.45) * 0.48 + smoothstep(0.22, 0.88, rc) * 0.52;
+}
+
+/// Stepped karst limestone terrace & spire profile: flat alluvial benches -> abrupt vertical carbonate pillars.
+fn tw_karst_profile(r: Float) -> Float {
+    let rc = clamp(r, 0.0, 1.0);
+    let bench = smoothstep(0.10, 0.26, rc) * 0.28;
+    let spire = pow(smoothstep(0.28, 0.92, rc), 1.35) * 0.72;
+    return bench + spire;
+}
+
+/// Bilinear lookup into finalized terrain heightmap `cmap` (`height, mat_blend, lip, biome_pack`) at world XZ.
+fn tw_sample_map(cmap: Grid<Vec4>, xz: Vec2, world_half: Float) -> Vec4 {
+    let uv = clamp((xz / max(world_half, 1.0)) * 0.5 + vec2(0.5, 0.5), vec2(0.001, 0.001), vec2(0.999, 0.999));
+    return at_linear(cmap, uv * size(cmap) - vec2(0.5, 0.5));
+}
+
+/// Bilinear lookup into geomorphology map `cmap_geo` (`flow_gully, talus_scree, ridge_curv, macro_ao`) at world XZ.
+fn tw_sample_geo(cmap_geo: Grid<Vec4 as unorm8>, xz: Vec2, world_half: Float) -> Vec4 {
+    let uv = clamp((xz / max(world_half, 1.0)) * 0.5 + vec2(0.5, 0.5), vec2(0.001, 0.001), vec2(0.999, 0.999));
+    return at_linear(cmap_geo, uv * size(cmap_geo) - vec2(0.5, 0.5));
+}
+
+/// Strictly conservative nearest-cell lookup into 2-scale `(max_h_near, max_h_far, min_lip_near, min_lip_far)` pyramid.
+fn tw_sample_hi(cmap_hi: Grid<Vec4>, xz: Vec2, world_half: Float) -> Vec4 {
+    let uv = clamp((xz / max(world_half, 1.0)) * 0.5 + vec2(0.5, 0.5), vec2(0.0, 0.0), vec2(0.9999, 0.9999));
+    let sz = size(cmap_hi);
+    let idx = clamp(floor(uv * sz), vec2(0.0, 0.0), max(sz - vec2(1.0, 1.0), vec2(0.0, 0.0)));
+    return at(cmap_hi, idx);
+}
+
+/// Distance-adaptive analytical 2-tap heightfield normal automatically scaled to `world_half` and map resolution.
+fn tw_map_normal(cmap: Grid<Vec4>, p: Vec3, t_dist: Float, world_half: Float) -> Vec3 {
+    let cell_m = (2.0 * max(world_half, 1.0)) / max(size(cmap).x, 2.0);
+    let e_f = clamp(max(t_dist * 0.0042, cell_m * 0.65), cell_m * 0.50, max(cell_m * 4.0, 5.2));
+    let hx = tw_sample_map(cmap, p.xz + vec2(e_f, 0.0), world_half).x - tw_sample_map(cmap, p.xz - vec2(e_f, 0.0), world_half).x;
+    let hz = tw_sample_map(cmap, p.xz + vec2(0.0, e_f), world_half).x - tw_sample_map(cmap, p.xz - vec2(0.0, e_f), world_half).x;
+    return tw_safe_norm(vec3(0.0 - hx, 2.0 * e_f, 0.0 - hz), vec3(0.0, 1.0, 0.0));
+}

@@ -1,0 +1,11 @@
+scene smoke.esn
+window 512 512 1.0
+frame 0.0 to 0.1 every 0.1
+expect w_island.spec[0].world_half = 128.0
+expect w_karst.spec[0].world_half = 500.0
+expect w_canyon.spec[0].world_half = 1500.0
+expect w_alpine.spec[0].world_half = 4000.0
+expect w_alpine.spec[0].r_far >= 900.0
+expect w_island.spec[0].r_near <= 20.0
+expect w_canyon.cmap_hi[0].z >= 0.14
+expect pic.result[0].w = 1.0

@@ -1,0 +1,116 @@
+//! Drop-In 15-Pass Frame-0 GPU Terrain Erosion & Exact MVT Acceleration Pyramid Builder (`terrain_world.entpkg`):
+//!   - Feed ANY custom raw world map `raw_map: Grid<Vec4>` (`x = height_m, y = mat_blend, z = init_flow, w = biome_pack`)
+//!     at ANY resolution (`256 .. 4096`) and ANY world half-extent `world_half` (`64m .. 8,000m+`)!
+//!   - Runs ONCE at Frame 0 (`0.000 ms/frame` runtime cost!), outputs:
+//!       * `cmap`:     finalized `(height_m, mat_blend, exact_lipschitz, biome_pack)`
+//!       * `cmap_geo`: geomorphology `(flow_gully, talus_scree, ridge_curv, macro_ao)` (`unorm8`)
+//!       * `cmap_hi`:  conservative 2-scale `(max_h_near, max_h_far, min_lip_near, min_lip_far)` pyramid
+//!       * `spec`:     exact `Rows<TerrainSpec>` auto-scaled to `world_half` and `size(raw_map)`!
+use "../kernels/";
+
+input raw_map: Grid<Vec4>;
+
+param world_half: Float = 1500.0;
+param walkable_slope: Float = 0.64;
+param min_erode_h: Float = 8.0;
+param erosion_strength: Float = 1.0;
+param water_level: Float = 0.0;
+
+node e1: terrain_world.erode_step@1 {
+    prev <- raw_map;
+    world_half = world_half; stride = 16; walkable_slope = walkable_slope;
+    min_erode_h = min_erode_h; erosion_strength = erosion_strength; init_talus = 1;
+    domain = size(prev);
+}
+node e2: terrain_world.erode_step@1 {
+    prev <- e1.result;
+    world_half = world_half; stride = 12; walkable_slope = walkable_slope;
+    min_erode_h = min_erode_h; erosion_strength = erosion_strength; init_talus = 0;
+    domain = size(prev);
+}
+node e3: terrain_world.erode_step@1 {
+    prev <- e2.result;
+    world_half = world_half; stride = 8; walkable_slope = walkable_slope;
+    min_erode_h = min_erode_h; erosion_strength = erosion_strength; init_talus = 0;
+    domain = size(prev);
+}
+node e4: terrain_world.erode_step@1 {
+    prev <- e3.result;
+    world_half = world_half; stride = 6; walkable_slope = walkable_slope;
+    min_erode_h = min_erode_h; erosion_strength = erosion_strength; init_talus = 0;
+    domain = size(prev);
+}
+node e5: terrain_world.erode_step@1 {
+    prev <- e4.result;
+    world_half = world_half; stride = 4; walkable_slope = walkable_slope;
+    min_erode_h = min_erode_h; erosion_strength = erosion_strength; init_talus = 0;
+    domain = size(prev);
+}
+node e6: terrain_world.erode_step@1 {
+    prev <- e5.result;
+    world_half = world_half; stride = 3; walkable_slope = walkable_slope;
+    min_erode_h = min_erode_h; erosion_strength = erosion_strength; init_talus = 0;
+    domain = size(prev);
+}
+node e7: terrain_world.erode_step@1 {
+    prev <- e6.result;
+    world_half = world_half; stride = 2; walkable_slope = walkable_slope;
+    min_erode_h = min_erode_h; erosion_strength = erosion_strength; init_talus = 0;
+    domain = size(prev);
+}
+node e8: terrain_world.erode_step@1 {
+    prev <- e7.result;
+    world_half = world_half; stride = 2; walkable_slope = walkable_slope;
+    min_erode_h = min_erode_h; erosion_strength = erosion_strength; init_talus = 0;
+    domain = size(prev);
+}
+node e9: terrain_world.erode_step@1 {
+    prev <- e8.result;
+    world_half = world_half; stride = 1; walkable_slope = walkable_slope;
+    min_erode_h = min_erode_h; erosion_strength = erosion_strength; init_talus = 0;
+    domain = size(prev);
+}
+node e10: terrain_world.erode_step@1 {
+    prev <- e9.result;
+    world_half = world_half; stride = 1; walkable_slope = walkable_slope;
+    min_erode_h = min_erode_h; erosion_strength = erosion_strength; init_talus = 0;
+    domain = size(prev);
+}
+
+node fin: terrain_world.finalize@1 {
+    eroded <- e10.result;
+    raw_map <- raw_map;
+    world_half = world_half;
+    domain = size(eroded);
+}
+
+node m4: terrain_world.max4_cmap@1 {
+    src <- fin.cmap;
+    domain = max(ceil(size(src) * 0.25), vec2(4, 4));
+}
+node m16: terrain_world.max4_pair@1 {
+    src <- m4.result;
+    domain = max(ceil(size(src) * 0.25), vec2(4, 4));
+}
+node m64: terrain_world.max4_pair@1 {
+    src <- m16.result;
+    domain = max(ceil(size(src) * 0.25), vec2(4, 4));
+}
+node hi: terrain_world.build_hi@1 {
+    m_near <- m16.result;
+    m_far <- m64.result;
+    domain = size(m_near);
+}
+node spec: terrain_world.pack_spec@1 {
+    cmap <- fin.cmap;
+    cmap_hi <- hi.result;
+    m_far <- m64.result;
+    world_half = world_half;
+    water_level = water_level;
+    domain = 1;
+}
+
+output cmap <- fin.cmap;
+output cmap_geo <- fin.cmap_geo;
+output cmap_hi <- hi.result;
+output spec <- spec.result;

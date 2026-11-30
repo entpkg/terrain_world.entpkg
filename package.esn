@@ -1,0 +1,16 @@
+//! Terrain World — Scale-Invariant Frame-0 GPU Hydraulic/Thermal Erosion, Conservative MVT Pyramid
+//! & Exact Multi-Scale Terrain Ray-Tracing Package (`64m` courtyards to `16km+` open continents):
+//!   1. Multi-biome scale-invariant tectonic world seeder (`terrain_seed.ent`: Desert Canyon, Alpine Range,
+//!      Volcanic Archipelago, Karst Limestone Basin — automatic geological relief scaling for any `world_half`!)
+//!   2. 10-pass multi-stride Frame-0 GPU hydraulic gully & thermal talus erosion (`terrain_erode.ent`,
+//!      `0.000 ms/frame` runtime, strict `0.000m` walkable height parity on slopes `<= walkable_slope`!)
+//!   3. Exact 2-scale `(Max-Height, Min-Lipschitz)` pyramid & `TerrainSpec` (`terrain_pyramid.ent`) providing
+//!      provable Mean-Value-Theorem 3D Euclidean lower bounds automatically scaled to any `world_half` & resolution
+//!   4. Provably conservative quarter-res cone pre-pass, full-res `loop 128` + 5-step binary bisection ray-march,
+//!      soft penumbra sun shadows & 100% seamless atmospheric horizon dissolve (`terrain_trace.ent`)
+//!   5. Drop-in sub-graphs: `graphs/erode_and_build.esn` (bring any custom heightmap) & `graphs/generate_world.esn`.
+package terrain_world@1 { language = 1; ir = 1; }
+
+use "random.entpkg";
+use "geometry.entpkg";
+use "kernels/";

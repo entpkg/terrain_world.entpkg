@@ -1,0 +1,145 @@
+//! 2x2 Multi-Scale 3D Ray-Marched World Contact Sheet & Smoke Test (`terrain_world.entpkg`)!
+//! Verifies 4 DIFFERENT WORLD SIZES & 4 DIFFERENT BIOMES in a single scene using `generate_world.esn`,
+//! `tw_trace_cone`, `tw_trace_from` (5-step binary bisection), `tw_sun_shadow`, `tw_map_normal` & `tw_horizon_dissolve`:
+//!   - Top-Left  (`256m x 256m`,  `world_half = 128m`):  Volcanic Caldera Archipelago (`biome = 2`)
+//!   - Top-Right (`1km  x 1km`,   `world_half = 500m`):  Karst Limestone Terraces & River (`biome = 3`)
+//!   - Bot-Left  (`3km  x 3km`,   `world_half = 1500m`): Desert Canyon, Dunes & Oasis (`biome = 0`)
+//!   - Bot-Right (`8km  x 8km`,   `world_half = 4000m`): Massive Alpine Mountain Massif (`biome = 1`)
+use "terrain_world.entpkg";
+use "geometry.entpkg";
+
+node w_island: graph "terrain_world.entpkg/graphs/generate_world.esn" {
+    biome = 2; world_half = 128.0; res = 256; seed = 11; min_erode_h = 2.0; erosion_strength = 0.9;
+}
+node w_karst: graph "terrain_world.entpkg/graphs/generate_world.esn" {
+    biome = 3; world_half = 500.0; res = 256; seed = 19; min_erode_h = 4.0; erosion_strength = 1.0;
+}
+node w_canyon: graph "terrain_world.entpkg/graphs/generate_world.esn" {
+    biome = 0; world_half = 1500.0; res = 256; seed = 29; min_erode_h = 8.0; erosion_strength = 1.0;
+}
+node w_alpine: graph "terrain_world.entpkg/graphs/generate_world.esn" {
+    biome = 1; world_half = 4000.0; res = 256; seed = 37; min_erode_h = 16.0; erosion_strength = 1.0;
+}
+
+fn smoke_render_panel(
+    lq: Vec2, ext: Vec2, biome: Int,
+    cmap: Grid<Vec4>, cmap_geo: Grid<Vec4 as unorm8>, cmap_hi: Grid<Vec4>, spec: TerrainSpec
+) -> Vec3 {
+    let wh = spec.world_half;
+    let eye_xz = if biome == 2 { vec2(0.0 - wh * 0.70, 0.0 - wh * 0.70) }
+        else if biome == 3 { vec2(wh * 0.02, 0.0 - wh * 0.52) }
+        else if biome == 0 { vec2(wh * 0.02, 0.0 - wh * 0.44) }
+        else { vec2(0.0 - wh * 0.02, 0.0 - wh * 0.48) };
+    let g_eye = tw_sample_map(cmap, eye_xz, wh).x;
+    let eye_y = max(g_eye + spec.max_height * 0.14, spec.max_height * (if biome == 2 { 0.62 } else if biome == 1 { 0.34 } else { 0.24 }));
+    let eye_pos = vec3(eye_xz.x, eye_y, eye_xz.y);
+    let target = vec3(0.0, spec.max_height * (if biome == 2 { 0.18 } else { 0.22 }), wh * 0.24);
+    let fwd = normalize(target - eye_pos);
+    let right = normalize(cross(fwd, vec3(0.0, 1.0, 0.0)));
+    let up = cross(right, fwd);
+    let ndc = ((lq + vec2(0.5, 0.5)) / ext) * 2.0 - vec2(1.0, 1.0);
+    let rd = normalize(fwd * 1.12 + right * ndc.x - up * ndc.y);
+
+    let sun_dir = normalize(vec3(0.62, 0.44, -0.64));
+    let sky_zen = vec3(0.055, 0.22, 0.62);
+    let sky_hor = vec3(0.42, 0.64, 0.88);
+    let sky_col = mix(sky_hor, sky_zen, pow(clamp(rd.y, 0.0, 1.0), 0.55));
+
+    let mt = spec.max_trace * 1.35;
+    let t_pre = tw_trace_cone(eye_pos, rd, mt, 0.012, cmap, cmap_hi, spec);
+    let hit_raw = if t_pre >= mt {
+        vec4(-1.0, -1.0, 0.0, 0.0)
+    } else {
+        tw_trace_from(eye_pos, rd, max(t_pre, 0.08), mt, cmap, cmap_hi, spec)
+    };
+    let hit = tw_horizon_fallback(hit_raw, eye_pos.y, rd.y, mt, mt + 60.0, spec.water_level);
+
+    // Check water plane intersection at `y = spec.water_level`
+    let t_w = if eye_pos.y > spec.water_level + 0.05 && rd.y < -0.0005 {
+        (spec.water_level - eye_pos.y) / rd.y
+    } else { -1.0 };
+    let t_solid = if hit.x > 0.0 { hit.x } else { mt + 60.0 };
+    let is_water = t_w > 0.08 && t_w < t_solid && t_solid < mt + 40.0;
+
+    if hit.x <= 0.0 && !is_water {
+        return sky_col;
+    }
+
+    let t_fin = if is_water { t_w } else { hit.x };
+    let p = eye_pos + rd * t_fin;
+    let col_raw = if is_water {
+        let fres = 0.08 + 0.92 * pow(1.0 - clamp(0.0 - rd.y, 0.02, 1.0), 3.4);
+        let deep = if biome == 2 { vec3(0.015, 0.24, 0.34) } else { vec3(0.025, 0.14, 0.24) };
+        mix(deep, sky_col * 0.92, clamp(fres, 0.0, 0.88))
+    } else {
+        let n = tw_map_normal(cmap, p, hit.x, wh);
+        let geo = tw_sample_geo(cmap_geo, p.xz, wh);
+        let m4 = tw_sample_map(cmap, p.xz, wh);
+        let sh = tw_sun_shadow(p + n * max(spec.cell_m * 0.5, 0.25), sun_dir, wh * 0.65, cmap, cmap_hi, spec);
+        let ndl = max(dot(n, sun_dir), 0.0);
+        let bio = m4.w;
+        let rock_c = if biome == 1 {
+            let base = mix(vec3(0.14, 0.15, 0.18), vec3(0.28, 0.30, 0.33), geo.z);
+            let meadow = vec3(0.08, 0.17, 0.06);
+            let snow = vec3(0.74, 0.80, 0.88);
+            mix(mix(base, meadow, clamp(0.0 - bio, 0.0, 1.0) * smoothstep(0.52, 0.84, n.y)), snow, clamp(bio, 0.0, 1.0) * smoothstep(0.42, 0.78, n.y))
+        } else if biome == 2 {
+            let basalt = mix(vec3(0.09, 0.09, 0.10), vec3(0.22, 0.20, 0.17), geo.z);
+            let jungle = vec3(0.05, 0.16, 0.045);
+            let sand = vec3(0.48, 0.40, 0.26);
+            mix(mix(basalt, jungle, clamp(0.0 - bio, 0.0, 1.0)), sand, clamp(bio, 0.0, 1.0))
+        } else if biome == 3 {
+            let lime = mix(vec3(0.20, 0.22, 0.21), vec3(0.42, 0.42, 0.38), geo.z);
+            let moss = vec3(0.065, 0.18, 0.065);
+            mix(lime, moss, clamp(0.0 - bio, 0.0, 1.0) * smoothstep(0.38, 0.80, n.y))
+        } else {
+            let canyon = mix(vec3(0.26, 0.15, 0.09), vec3(0.46, 0.31, 0.20), geo.z);
+            let dune = vec3(0.50, 0.38, 0.23);
+            let oasis = vec3(0.10, 0.19, 0.07);
+            mix(mix(canyon, dune, clamp(bio, 0.0, 1.0)), oasis, clamp(0.0 - bio, 0.0, 1.0))
+        };
+        let gully = mix(1.0, 0.48, geo.x * 0.82);
+        rock_c * gully * (vec3(2.25, 2.02, 1.72) * (ndl * sh) + mix(vec3(0.14, 0.13, 0.12), sky_hor * 0.36, n.y * 0.5 + 0.5) * geo.w)
+    };
+    let fog = clamp(1.0 - exp(0.0 - t_fin / max(wh * 2.4, 1.0)), 0.0, 0.55);
+    let hazed = mix(col_raw, sky_hor, fog);
+    return tw_horizon_dissolve(hazed, sky_hor, t_fin, mt * 0.74, mt * 0.98);
+}
+
+kernel smoke.contact_sheet@1 {
+    requires { field.read; field.write; }
+    input c0: Grid<Vec4>; input g0: Grid<Vec4 as unorm8>; input h0: Grid<Vec4>; input s0: Rows<TerrainSpec>;
+    input c1: Grid<Vec4>; input g1: Grid<Vec4 as unorm8>; input h1: Grid<Vec4>; input s1: Rows<TerrainSpec>;
+    input c2: Grid<Vec4>; input g2: Grid<Vec4 as unorm8>; input h2: Grid<Vec4>; input s2: Rows<TerrainSpec>;
+    input c3: Grid<Vec4>; input g3: Grid<Vec4 as unorm8>; input h3: Grid<Vec4>; input s3: Rows<TerrainSpec>;
+    output result: Image;
+    compute {
+        let q = coord();
+        let half_ext = max(domain() * 0.5, vec2(1.0, 1.0));
+        let right = q.x >= half_ext.x;
+        let bot = q.y >= half_ext.y;
+        let lq = vec2(if right { q.x - half_ext.x } else { q.x }, if bot { q.y - half_ext.y } else { q.y });
+        let lin = if !bot && !right {
+            smoke_render_panel(lq, half_ext, 2, c0, g0, h0, at(s0, 0))
+        } else if !bot {
+            smoke_render_panel(lq, half_ext, 3, c1, g1, h1, at(s1, 0))
+        } else if !right {
+            smoke_render_panel(lq, half_ext, 0, c2, g2, h2, at(s2, 0))
+        } else {
+            smoke_render_panel(lq, half_ext, 1, c3, g3, h3, at(s3, 0))
+        };
+        let mapped = lin / (lin + vec3(0.75, 0.75, 0.75)) * 1.42;
+        let srgb = pow(clamp(mapped, vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 1.0)), vec3(0.4545, 0.4545, 0.4545));
+        return vec4(srgb, 1.0);
+    }
+}
+
+node pic: smoke.contact_sheet@1 {
+    c0 <- w_island.cmap; g0 <- w_island.cmap_geo; h0 <- w_island.cmap_hi; s0 <- w_island.spec;
+    c1 <- w_karst.cmap;  g1 <- w_karst.cmap_geo;  h1 <- w_karst.cmap_hi;  s1 <- w_karst.spec;
+    c2 <- w_canyon.cmap; g2 <- w_canyon.cmap_geo; h2 <- w_canyon.cmap_hi; s2 <- w_canyon.spec;
+    c3 <- w_alpine.cmap; g3 <- w_alpine.cmap_geo; h3 <- w_alpine.cmap_hi; s3 <- w_alpine.spec;
+    domain = vec2(512, 512);
+}
+
+output picture <- pic.result;

@@ -1,0 +1,121 @@
+// Frame-0 Scale-Invariant GPU Hydraulic & Thermal Talus Erosion + Finalizer (`terrain_world.entpkg`):
+//   - Works on ANY `world_half` (`64m .. 8,000m+`) and ANY map resolution (`256 .. 4096`): automatically derives `cell_m`!
+//   - Carves branching dendritic gullies, knife-edge ridges & concave cliff-base talus aprons ONLY on steep unwalkable slopes
+//     (`slope > walkable_slope`), preserving exact 0.000m walkable parity on ALL valley floors, beaches & dunes!
+//   - Preserves caller's `raw_map.w` (`biome_pack`) intact through the erosion pipeline into finalized `cmap.w`!
+use "terrain_math.ent";
+
+/// Single Frame-0 GPU Hydraulic + Thermal Talus Erosion Iteration (`0.000 ms/frame` runtime!).
+kernel terrain_world.erode_step@1 {
+    requires { field.read; field.write; }
+    input prev: Grid<Vec4>;
+    param world_half: Float = 1500.0;
+    param stride: Int = 1;
+    param walkable_slope: Float = 0.64;
+    param min_erode_h: Float = 8.0;
+    param erosion_strength: Float = 1.0;
+    param init_talus: Int = 0; // Set `1` on pass 1 so `raw_map.w` (`biome_pack`) is NOT treated as initial talus!
+    output result: Grid<Vec4>;
+    compute {
+        let q = coord();
+        let ext = size(prev);
+        let max_q = max(ext - vec2(1.0, 1.0), vec2(0.0, 0.0));
+        let c = at(prev, q);
+        let h0 = c.x;
+        let talus_prev = if init_talus != 0 { 0.0 } else { c.w };
+        let fs = float(max(stride, 1));
+
+        let p_l  = at(prev, clamp(q + vec2(0.0 - fs, 0.0),      vec2(0.0, 0.0), max_q));
+        let p_r  = at(prev, clamp(q + vec2(fs,       0.0),      vec2(0.0, 0.0), max_q));
+        let p_d  = at(prev, clamp(q + vec2(0.0,      0.0 - fs), vec2(0.0, 0.0), max_q));
+        let p_u  = at(prev, clamp(q + vec2(0.0,      fs),       vec2(0.0, 0.0), max_q));
+        let p_dl = at(prev, clamp(q + vec2(0.0 - fs, 0.0 - fs), vec2(0.0, 0.0), max_q));
+        let p_ur = at(prev, clamp(q + vec2(fs,       fs),       vec2(0.0, 0.0), max_q));
+        let p_dr = at(prev, clamp(q + vec2(fs,       0.0 - fs), vec2(0.0, 0.0), max_q));
+        let p_ul = at(prev, clamp(q + vec2(0.0 - fs, fs),       vec2(0.0, 0.0), max_q));
+
+        let avg_h = (p_l.x + p_r.x + p_d.x + p_u.x) * 0.16 + (p_dl.x + p_ur.x + p_dr.x + p_ul.x) * 0.09;
+        let max_up = max(max(max(p_l.x, p_r.x), max(p_d.x, p_u.x)), max(max(p_dl.x, p_ur.x), max(p_dr.x, p_ul.x)));
+        let min_dn = min(min(min(p_l.x, p_r.x), min(p_d.x, p_u.x)), min(min(p_dl.x, p_ur.x), min(p_dr.x, p_ul.x)));
+
+        let cell_m = ((max(world_half, 1.0) * 2.0) / max(ext.x, 1.0)) * fs;
+        let d_up = max(max_up - h0, 0.0);
+        let d_dn = max(h0 - min_dn, 0.0);
+        let slope_loc = clamp((d_up + d_dn) / max(2.0 * cell_m, 0.15), 0.0, 2.8);
+
+        let er_scale = clamp(erosion_strength, 0.0, 2.0);
+        let h_lo = max(min_erode_h, 0.5);
+        let er_w = smoothstep(h_lo, h_lo * 2.75, h0) * smoothstep(walkable_slope, walkable_slope + 0.42, slope_loc) * er_scale;
+        let talus_th = 0.72 * cell_m;
+
+        // 1. Thermal talus rockfall transfer + scree apron accumulation mask
+        let slump_out = max(d_dn - talus_th, 0.0) * 0.22 * er_w;
+        let slump_in  = max(d_up - talus_th, 0.0) * 0.24 * er_w;
+        let talus_add = smoothstep(0.58, 2.4, d_up / max(cell_m, 0.15)) * smoothstep(1.05, 0.16, d_dn / max(cell_m, 0.15)) * 0.28;
+        let talus_n = clamp(talus_prev * 0.92 + talus_add, 0.0, 1.0);
+
+        // 2. 8-direction hydraulic dendritic gully incision (scales cleanly with `cell_m` for any world size!)
+        let flow_in = (if p_l.x  > h0 { p_l.z  } else { 0.0 })
+            + (if p_r.x  > h0 { p_r.z  } else { 0.0 })
+            + (if p_d.x  > h0 { p_d.z  } else { 0.0 })
+            + (if p_u.x  > h0 { p_u.z  } else { 0.0 })
+            + ((if p_dl.x > h0 { p_dl.z } else { 0.0 })
+             + (if p_ur.x > h0 { p_ur.z } else { 0.0 })
+             + (if p_dr.x > h0 { p_dr.z } else { 0.0 })
+             + (if p_ul.x > h0 { p_ul.z } else { 0.0 })) * 0.55;
+        let concav = max(avg_h - h0, 0.0);
+        let flow_n = clamp(c.z * 0.42 + flow_in * 0.30 + concav * (0.24 * clamp(1.5 / max(cell_m, 0.25), 0.25, 2.0)), 0.0, 3.2);
+        let max_carve = clamp(cell_m * 0.36, 0.20, 4.5);
+        let carve = clamp(flow_n * slope_loc * 0.44 * er_w * clamp(cell_m / 1.46, 0.20, 3.0), 0.0, max_carve);
+        let h_new = max(h0 - slump_out + slump_in * 0.82 - carve, min(h0, 0.40));
+        return vec4(h_new, c.y, flow_n, talus_n);
+    }
+}
+
+/// Frame-0 Finalizer: packs exact eroded `cmap` (`height, mat_blend, EXACT Lipschitz, biome_pack`)
+/// AND `cmap_geo` (`flow_gully, talus_scree, ridge_curv, macro_ao`) for ANY `world_half` & resolution!
+kernel terrain_world.finalize@1 {
+    requires { field.read; field.write; }
+    input eroded: Grid<Vec4>;
+    input raw_map: Grid<Vec4>;
+    param world_half: Float = 1500.0;
+    output cmap: Grid<Vec4>;
+    output cmap_geo: Grid<Vec4 as unorm8>;
+    compute {
+        let q = coord();
+        let ext = size(eroded);
+        let max_q = max(ext - vec2(1.0, 1.0), vec2(0.0, 0.0));
+        let c = at(eroded, q);
+        let biome_pack = at(raw_map, q).w;
+        let h0 = c.x;
+
+        let hl  = at(eroded, clamp(q + vec2(-1.0,  0.0), vec2(0.0, 0.0), max_q)).x;
+        let hr  = at(eroded, clamp(q + vec2( 1.0,  0.0), vec2(0.0, 0.0), max_q)).x;
+        let hd  = at(eroded, clamp(q + vec2( 0.0, -1.0), vec2(0.0, 0.0), max_q)).x;
+        let hu  = at(eroded, clamp(q + vec2( 0.0,  1.0), vec2(0.0, 0.0), max_q)).x;
+        let hl2 = at(eroded, clamp(q + vec2(-3.0,  0.0), vec2(0.0, 0.0), max_q)).x;
+        let hr2 = at(eroded, clamp(q + vec2( 3.0,  0.0), vec2(0.0, 0.0), max_q)).x;
+        let hd2 = at(eroded, clamp(q + vec2( 0.0, -3.0), vec2(0.0, 0.0), max_q)).x;
+        let hu2 = at(eroded, clamp(q + vec2( 0.0,  3.0), vec2(0.0, 0.0), max_q)).x;
+
+        let cell_m = (max(world_half, 1.0) * 2.0) / max(ext.x, 1.0);
+        let gx  = (hr - hl) / (2.0 * cell_m);
+        let gz  = (hu - hd) / (2.0 * cell_m);
+        let gx2 = (hr2 - hl2) / (6.0 * cell_m);
+        let gz2 = (hu2 - hd2) / (6.0 * cell_m);
+        let slope = max(sqrt(gx * gx + gz * gz), sqrt(gx2 * gx2 + gz2 * gz2));
+        let lip = clamp(0.84 / sqrt(1.0 + slope * slope), 0.14, 0.88);
+
+        let lap_s = 1.46 / max(cell_m, 0.15);
+        let lap = ((h0 - 0.25 * (hl + hr + hd + hu)) * 0.45 + (h0 - 0.25 * (hl2 + hr2 + hd2 + hu2)) * 0.55) * lap_s;
+        let ridge_c = clamp(0.5 + lap * 0.30, 0.0, 1.0);
+        let flow_m = clamp(smoothstep(0.24, 1.60, c.z) * smoothstep(2.0, 12.0, h0), 0.0, 1.0);
+        let talus_m = clamp(c.w, 0.0, 1.0);
+        let macro_ao = clamp(0.54 + lap * 0.18 + smoothstep(0.0, 20.0, h0) * 0.22, 0.24, 1.0);
+
+        return {
+            cmap: vec4(h0, c.y, lip, biome_pack),
+            cmap_geo: vec4(flow_m, talus_m, ridge_c, macro_ao)
+        };
+    }
+}

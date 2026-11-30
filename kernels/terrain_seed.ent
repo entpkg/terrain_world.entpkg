@@ -1,0 +1,164 @@
+// Scale-Invariant Multi-Biome Tectonic World Seeder (`terrain_world.entpkg`):
+// Generates geologically proportional open worlds at ANY scale (`world_half` = 64m courtyards .. 8,000m+ continents!):
+//   - `biome = 0`: Desert Canyon, Winding River & Tabular Danxia Mesas
+//   - `biome = 1`: Glaciated Alpine Mountain Range, U-Shaped Valley & Tarn Lake
+//   - `biome = 2`: Volcanic Archipelago / Caldera Coastal Island & Sandy Lagoon
+//   - `biome = 3`: Karst Limestone Terraces, Winding Alluvial River & Stepped Spires
+// Output `Grid<Vec4>`: `(height_m, mat_blend, initial_flow, biome_pack[-1..+1])` ready for `graphs/erode_and_build.esn`!
+use "terrain_math.ent";
+
+/// Auto-proportional tectonic relief height in meters for a given `world_half` (power-law geological scaling!).
+///   - `world_half = 128m`  (256m world) -> `~36m`
+///   - `world_half = 500m`  (1km world)  -> `~97m`
+///   - `world_half = 1500m` (3km world)  -> `~215m`
+///   - `world_half = 4000m` (8km world)  -> `~435m`
+fn tw_auto_height_scale(world_half: Float) -> Float {
+    let wh = max(world_half, 32.0);
+    return clamp(pow(wh / 1500.0, 0.72) * 215.0, 18.0, 960.0);
+}
+
+/// Evaluates raw normalized-coordinate `(u, v) in [-1, +1]^2` multi-biome elevation `(height, mat_blend, biome_pack)`.
+fn tw_eval_biome_uv(u: Vec2, biome: Int, h_scale: Float, seed: Int) -> Vec3 {
+    let s = seed * 31;
+    let warp_lo = vec2(
+        tw_nfbm2(u * 3.4 + vec2(1.7, -2.3), 3, 101 + s) - 0.5,
+        tw_nfbm2(u * 3.4 + vec2(-4.1, 3.9), 3, 113 + s) - 0.5
+    ) * 0.14;
+    let warp_mid = vec2(
+        tw_nfbm2(u * 11.5 + vec2(5.2, 1.3), 2, 127 + s) - 0.5,
+        tw_nfbm2(u * 11.5 + vec2(-2.9, 6.4), 2, 137 + s) - 0.5
+    ) * 0.032;
+    let ub = u + warp_lo;
+    let um = u + warp_mid;
+    let rad = length(u);
+
+    if biome == 1 {
+        // 1: Glaciated Alpine Mountain Range + Glacial Valley + Dramatic Cirque Tarn Lake
+        let valley_x = sin(u.y * 2.6 + 0.3) * 0.14;
+        let dv = abs(u.x - valley_x);
+        let valley_w = smoothstep(0.20, 0.045, dv) * smoothstep(0.42, -0.15, u.y);
+        let tarn_d = length(vec2((u.x - valley_x) / 0.14, (u.y - 0.02) / 0.18));
+        let tarn_w = smoothstep(1.12, 0.45, tarn_d);
+        let ridge1 = tw_nridged2(ub * 3.1 + vec2(2.1, -1.7), 5, 211 + s);
+        let ridge2 = tw_nridged2(um * 7.8 + vec2(-3.4, 2.8), 4, 223 + s);
+        let peaks = tw_alpine_profile(clamp(ridge1 * 0.76 + ridge2 * 0.28, 0.0, 1.0));
+        let back_wall = smoothstep(0.08, 0.58, u.y) * 1.10;
+        let side_wall = smoothstep(0.10, 0.44, dv) * 0.96;
+        let amph = clamp(max(back_wall, side_wall), 0.0, 1.15) * smoothstep(1.02, 0.90, rad);
+        let floor_h = mix(0.018, -0.028, tarn_w) + (tw_nfbm2(u * 9.0, 2, 239 + s) - 0.5) * 0.012;
+        let h_norm = mix(floor_h + peaks * amph, floor_h, valley_w * 0.92);
+        let h_m = h_norm * h_scale;
+        let snow_pack = clamp(smoothstep(0.36, 0.64, h_norm) * 0.95, 0.0, 1.0);
+        let meadow_pack = clamp(smoothstep(0.24, 0.04, h_norm) * smoothstep(-0.002, 0.012, h_norm) * 0.92, 0.0, 1.0);
+        let bio = if snow_pack > meadow_pack { snow_pack } else { 0.0 - meadow_pack };
+        return vec3(h_m, clamp(smoothstep(0.15, 0.55, h_norm), 0.0, 1.0), bio);
+    }
+
+    if biome == 2 {
+        // 2: Volcanic Archipelago / Caldera Island surrounded by turquoise ocean & sandy coves!
+        let island_r = length(ub * vec2(1.06, 0.98));
+        let coast_n = (tw_nfbm2(ub * 4.2 + vec2(3.1, -2.7), 4, 307 + s) - 0.5) * 0.22;
+        let land_env = smoothstep(0.68, 0.22, island_r + coast_n);
+        let lagoon_d = length(ub - vec2(-0.16, -0.22));
+        let lagoon_cut = smoothstep(0.26, 0.08, lagoon_d) * 0.45;
+        let caldera_r = length(ub - vec2(0.06, 0.14));
+        let cone_env = smoothstep(0.46, 0.05, caldera_r);
+        let crater_dip = smoothstep(0.14, 0.03, caldera_r) * 0.30;
+        let ribs = tw_nridged2(um * 7.2 + vec2(-1.5, 4.2), 5, 317 + s);
+        let ridge_h = (cone_env * (0.72 + ribs * 0.40) - crater_dip) * smoothstep(0.04, 0.26, land_env);
+        let hills = tw_alpine_profile(ribs) * land_env * 0.48;
+        let sea_floor = -0.055 * smoothstep(0.22, 0.74, island_r + coast_n);
+        let land_h = (max(ridge_h, hills) + land_env * 0.05) * smoothstep(0.02, 0.14, land_env) - lagoon_cut * 0.12;
+        let h_norm = mix(sea_floor, max(sea_floor, land_h), smoothstep(0.02, 0.18, land_env));
+        let h_m = h_norm * h_scale;
+        let beach = smoothstep(0.07, 0.004, h_norm) * smoothstep(-0.015, 0.008, h_norm);
+        let jungle = smoothstep(0.03, 0.16, h_norm) * smoothstep(0.56, 0.26, h_norm);
+        let bio = if beach > jungle { beach * 0.90 } else { 0.0 - jungle * 0.92 };
+        return vec3(h_m, clamp(smoothstep(0.20, 0.58, h_norm), 0.0, 1.0), bio);
+    }
+
+    if biome == 3 {
+        // 3: Karst Limestone Terraces, Winding Alluvial River & Stepped Carbonate Spires
+        let river_x = sin(u.y * 4.2 - 0.5) * 0.20 + sin(u.y * 1.8 + 0.9) * 0.08;
+        let dr = abs(u.x - river_x);
+        let river_w = smoothstep(0.13, 0.035, dr) * smoothstep(0.96, 0.72, abs(u.y));
+        let plain_w = smoothstep(0.24, 0.08, dr);
+        let cell_r = tw_nridged2(ub * 4.6 + vec2(-2.4, 1.8), 5, 401 + s);
+        let fine_r = tw_nridged2(um * 11.0 + vec2(3.7, -4.1), 3, 419 + s);
+        let karst_h = tw_karst_profile(clamp(cell_r * 0.74 + fine_r * 0.30, 0.0, 1.0));
+        let rim = smoothstep(0.10, 0.36, dr) * smoothstep(1.02, 0.88, rad);
+        let river_bed = -0.024 * river_w + (tw_nfbm2(u * 12.0, 2, 431 + s) - 0.5) * 0.008;
+        let terrace = 0.014 + tw_nfbm2(u * 6.5, 3, 439 + s) * 0.042;
+        let h_norm = mix(terrace + karst_h * rim * 1.04, river_bed, river_w);
+        let h_m = h_norm * h_scale;
+        let lush = clamp((plain_w * 0.85 + smoothstep(0.36, 0.06, h_norm) * 0.52) * smoothstep(-0.004, 0.015, h_norm), 0.0, 1.0);
+        return vec3(h_m, clamp(smoothstep(0.22, 0.68, h_norm), 0.0, 1.0), 0.0 - lush);
+    }
+
+    // 0 (Default): Desert Canyon Basin, Winding Oasis River, Golden Erg Dunes & Tabular Danxia Mesas
+    let river_x = sin(u.y * 2.8 + 0.25) * 0.14 - smoothstep(0.10, 0.65, u.y) * 0.12;
+    let dr = abs(u.x - river_x);
+    let river_w = smoothstep(0.15, 0.042, dr) * smoothstep(0.95, 0.72, abs(u.y));
+    let ford_r = length(vec2(u.x / 0.22, (u.y + 0.20) / 0.34));
+    let ford_w = smoothstep(1.18, 0.48, ford_r);
+    let valley_w = max(river_w, ford_w);
+
+    let r_big = tw_nridged2(ub * 3.4 + vec2(1.9, -1.4), 5, 503 + s);
+    let r_spurs = tw_nridged2(um * 9.5 + vec2(-3.2, 2.4), 4, 521 + s);
+    let mesa = tw_mesa_profile(r_big, 1.12, 0.96);
+
+    // Sweeping eastern sand dunes (`u.x > 0.14`)
+    let dune_m = smoothstep(0.14, 0.40, u.x) * smoothstep(0.92, 0.58, u.x) * (1.0 - valley_w);
+    let d1 = 1.0 - abs(sin(u.x * 24.0 + u.y * 14.0 + sin(u.y * 9.0) * 1.3));
+    let dune_h = dune_m * (0.07 + d1 * d1 * 0.11);
+
+    // Dramatic stepped mesa walls framing the sunlit canyon valley & back amphitheater
+    let wall_w = clamp(smoothstep(0.12, 0.44, dr) + smoothstep(0.28, 0.66, u.y) * 0.75, 0.0, 1.0) * smoothstep(1.01, 0.89, rad);
+    let rock_h = wall_w * (0.10 + mesa * 0.88 + r_spurs * 0.14 * smoothstep(0.20, 0.70, r_big));
+    let dry_base = 0.008 + tw_nfbm2(u * 5.8, 3, 541 + s) * 0.024;
+    let water_bed = -0.018 * smoothstep(0.12, 0.025, dr) + (tw_nfbm2(u * 14.0, 2, 547 + s) - 0.5) * 0.006;
+    let h_norm = mix(dry_base + max(rock_h, dune_h), water_bed, valley_w * 0.94);
+    let h_m = h_norm * h_scale;
+
+    let oasis_shore = smoothstep(0.22, 0.07, dr) * smoothstep(0.03, 0.09, dr) * smoothstep(0.06, 0.005, h_norm);
+    let dune_w = clamp(smoothstep(0.02, 0.09, dune_h - rock_h * 0.7) * dune_m, 0.0, 1.0);
+    let bio = if dune_w > oasis_shore { dune_w } else { 0.0 - oasis_shore };
+    let red_w = clamp(smoothstep(0.12, 0.52, rock_h) * (1.0 - dune_w * 0.8), 0.0, 1.0);
+    return vec3(h_m, red_w, bio);
+}
+
+/// Frame-0 Multi-Biome Raw World Seed (`0.000 ms/frame` runtime!).
+/// Automatically scales relief & pre-erosion cliff gullies cleanly for ANY `world_half` (`64m .. 8,000m+`)!
+kernel terrain_world.seed_biome@1 {
+    requires { field.write; }
+    param biome: Int = 0;
+    param world_half: Float = 1500.0;
+    param height_scale: Float = 0.0;     // `<= 0.0` uses automatic geological power-law scaling for `world_half`!
+    param walkable_slope: Float = 0.64;  // Slopes below this threshold keep 0.000m analytical walkable parity!
+    param seed: Int = 17;
+    output result: Grid<Vec4>;
+    compute {
+        let px = coord();
+        let ext = max(domain(), vec2(2.0, 2.0));
+        let uv = (px + vec2(0.5, 0.5)) / ext;
+        let u = uv * 2.0 - vec2(1.0, 1.0);
+        let h_sc = if height_scale > 0.5 { height_scale } else { tw_auto_height_scale(world_half) };
+
+        let c0 = tw_eval_biome_uv(u, biome, h_sc, seed);
+        let du = max(2.0 / ext.x, 0.0012);
+        let hx = (tw_eval_biome_uv(u + vec2(du, 0.0), biome, h_sc, seed).x
+                - tw_eval_biome_uv(u - vec2(du, 0.0), biome, h_sc, seed).x) / (2.0 * du * max(world_half, 1.0));
+        let hz = (tw_eval_biome_uv(u + vec2(0.0, du), biome, h_sc, seed).x
+                - tw_eval_biome_uv(u - vec2(0.0, du), biome, h_sc, seed).x) / (2.0 * du * max(world_half, 1.0));
+        let slope = sqrt(hx * hx + hz * hz);
+
+        // Seed multi-scale dendritic pre-erosion gullies ONLY on steep unwalkable cliffs (`slope > walkable_slope`)!
+        let dune_guard = 1.0 - clamp(c0.z, 0.0, 1.0);
+        let cliff_only = smoothstep(walkable_slope, walkable_slope + 0.44, slope) * smoothstep(h_sc * 0.045, h_sc * 0.16, c0.x) * dune_guard;
+        let s = seed * 31;
+        let r_macro = tw_nridged2(u * 22.0 + vec2(11.3, -7.7), 4, 601 + s);
+        let r_fine  = tw_nridged2(u * 62.0 + vec2(-5.9, 13.4), 3, 613 + s);
+        let gull = ((r_macro - 0.45) * 0.032 + (r_fine - 0.5) * 0.011) * h_sc * cliff_only;
+        return vec4(max(c0.x + gull, min(c0.x, 0.45)), c0.y, 0.22, c0.z);
+    }
+}

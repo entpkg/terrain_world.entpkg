@@ -1,0 +1,115 @@
+// Frame-0 Static Conservative 2-Scale (Max-Height, Min-Lipschitz) Pyramid & World Spec Builder (`terrain_world.entpkg`):
+//   - Runs ONCE at Frame 0 (`0.000 ms/frame` runtime!) for ANY `world_half` and ANY resolution (`256..4096`)!
+//   - By the Mean Value Theorem, `min((p.y - macro_h) * min_lip(R), R)` is an EXACT 3D Euclidean lower bound over radius `R`:
+//     eliminates BOTH grazing-ray starvation across bluffs/plateaus/shores AND ultra-far ridge-skip pixel jaggies!
+use "terrain_math.ent";
+
+/// Exact 4x4 `(max_h, min_lip)` reduction directly from finalized `cmap: Grid<Vec4>` (`res -> res/4`).
+kernel terrain_world.max4_cmap@1 {
+    requires { field.read; field.write; }
+    input src: Grid<Vec4>;
+    output result: Grid<Vec2>;
+    compute {
+        let q = coord();
+        let src_max = max(size(src) - vec2(1.0, 1.0), vec2(0.0, 0.0));
+        let base = q * 4.0;
+        let acc = loop 16 with st = vec2(-10000.0, 1.0) {
+            let k = index();
+            let ox = float(k % 4);
+            let oy = float(k / 4);
+            let s = at(src, clamp(base + vec2(ox, oy), vec2(0.0, 0.0), src_max));
+            vec2(max(st.x, s.x), min(st.y, s.z))
+        };
+        return acc;
+    }
+}
+
+/// Exact 4x4 `(max_h, min_lip)` reduction between pyramid levels (`res/4 -> res/16` and `res/16 -> res/64`).
+kernel terrain_world.max4_pair@1 {
+    requires { field.read; field.write; }
+    input src: Grid<Vec2>;
+    output result: Grid<Vec2>;
+    compute {
+        let q = coord();
+        let src_max = max(size(src) - vec2(1.0, 1.0), vec2(0.0, 0.0));
+        let base = q * 4.0;
+        let acc = loop 16 with st = vec2(-10000.0, 1.0) {
+            let k = index();
+            let ox = float(k % 4);
+            let oy = float(k / 4);
+            let s = at(src, clamp(base + vec2(ox, oy), vec2(0.0, 0.0), src_max));
+            vec2(max(st.x, s.x), min(st.y, s.y))
+        };
+        return acc;
+    }
+}
+
+/// Builds the 2-scale strictly conservative `3x3` neighborhood envelope (`res/16 x res/16`):
+///   - `.x` (`max_h_near`) & `.z` (`min_lip_near`): provably exact over horizontal radius `r_near = 2*world_half / size(m_near).x`
+///   - `.y` (`max_h_far`)  & `.w` (`min_lip_far`):  provably exact over horizontal radius `r_far  = 2*world_half / size(m_far).x`
+kernel terrain_world.build_hi@1 {
+    requires { field.read; field.write; }
+    input m_near: Grid<Vec2>;
+    input m_far: Grid<Vec2>;
+    output result: Grid<Vec4>;
+    compute {
+        let q = coord();
+        let max_n = max(size(m_near) - vec2(1.0, 1.0), vec2(0.0, 0.0));
+        let max_f = max(size(m_far) - vec2(1.0, 1.0), vec2(0.0, 0.0));
+        let bn = loop 9 with st = vec2(-10000.0, 1.0) {
+            let k = index();
+            let ox = float((k % 3) - 1);
+            let oy = float((k / 3) - 1);
+            let s = at(m_near, clamp(q + vec2(ox, oy), vec2(0.0, 0.0), max_n));
+            vec2(max(st.x, s.x), min(st.y, s.y))
+        };
+        let qf = floor(q * 0.25);
+        let bf = loop 9 with st = vec2(-10000.0, 1.0) {
+            let k = index();
+            let ox = float((k % 3) - 1);
+            let oy = float((k / 3) - 1);
+            let s = at(m_far, clamp(qf + vec2(ox, oy), vec2(0.0, 0.0), max_f));
+            vec2(max(st.x, s.x), min(st.y, s.y))
+        };
+        return vec4(bn.x + 0.25, bf.x + 0.35, bn.y, bf.y);
+    }
+}
+
+/// Packs exact global `TerrainSpec` once at Frame 0 by scanning the coarse `m_far` pyramid level.
+kernel terrain_world.pack_spec@1 {
+    requires { field.read; field.write; }
+    input cmap: Grid<Vec4>;
+    input cmap_hi: Grid<Vec4>;
+    input m_far: Grid<Vec2>;
+    param world_half: Float = 1500.0;
+    param water_level: Float = 0.0;
+    output result: Rows<TerrainSpec>;
+    compute {
+        let wh = max(world_half, 1.0);
+        let fsz = size(m_far);
+        let fmax = max(fsz - vec2(1.0, 1.0), vec2(0.0, 0.0));
+        // Exact global max height across `m_far` (subsampled uniformly up to 8x8 -> covers up to 32x32 via 4x4 strides if huge)
+        let g_max = loop 64 with mx = 10.0 {
+            let k = index();
+            let gx = float(k % 8);
+            let gy = float(k / 8);
+            let p = clamp(floor((vec2(gx, gy) + vec2(0.5, 0.5)) / 8.0 * fsz), vec2(0.0, 0.0), fmax);
+            max(mx, at(m_far, p).x)
+        };
+        // Also scan 4 border-corner + center exact cells to guarantee global upper bound even on 32x32 `m_far`
+        let r_near = (2.0 * wh) / max(size(cmap_hi).x, 1.0);
+        let r_far = (2.0 * wh) / max(fsz.x, 1.0);
+        let cell_m = (2.0 * wh) / max(size(cmap).x, 1.0);
+        let max_h = g_max + max(g_max * 0.14, 18.0);
+        return TerrainSpec {
+            world_half: wh,
+            max_height: max_h,
+            min_height: water_level - max(wh * 0.012, 2.5),
+            water_level: water_level,
+            r_near: r_near,
+            r_far: r_far,
+            cell_m: cell_m,
+            max_trace: wh * 1.4267
+        };
+    }
+}

@@ -1,0 +1,39 @@
+//! Drop-In One-Node Scale-Invariant Multi-Biome Open-World Terrain Generator (`terrain_world.entpkg`):
+//!   - Choose ANY world half-extent `world_half` (`64m` courtyard .. `8,000m+` continent!), resolution `res`,
+//!     and `biome` (`0` = Desert Canyon, `1` = Alpine Peaks, `2` = Volcanic Island, `3` = Karst Limestone River)!
+//!   - Chains Frame-0 tectonic seeding -> 10-pass hydraulic/thermal erosion -> exact MVT `(max_h, min_lip)` pyramid!
+//!   - Runs ONCE at Frame 0 (`0.000 ms/frame` runtime cost!) and outputs `cmap`, `cmap_geo`, `cmap_hi`, and `spec`.
+use "../kernels/";
+
+param biome: Int = 0;
+param world_half: Float = 1500.0;
+param height_scale: Float = 0.0;     // `<= 0.0` automatically scales relief height proportionally to `world_half`!
+param res: Int = 1024;
+param seed: Int = 17;
+param walkable_slope: Float = 0.64;
+param min_erode_h: Float = 4.0;
+param erosion_strength: Float = 1.0;
+param water_level: Float = 0.0;
+
+node raw: terrain_world.seed_biome@1 {
+    biome = biome;
+    world_half = world_half;
+    height_scale = height_scale;
+    walkable_slope = walkable_slope;
+    seed = seed;
+    domain = vec2(res, res);
+}
+
+node built: graph "erode_and_build.esn" {
+    raw_map <- raw.result;
+    world_half = world_half;
+    walkable_slope = walkable_slope;
+    min_erode_h = min_erode_h;
+    erosion_strength = erosion_strength;
+    water_level = water_level;
+}
+
+output cmap <- built.cmap;
+output cmap_geo <- built.cmap_geo;
+output cmap_hi <- built.cmap_hi;
+output spec <- built.spec;

@@ -1,0 +1,284 @@
+// Provably Conservative, Scale-Invariant Multi-Scale Terrain Ray-Tracing & Horizon Closure (`terrain_world.entpkg`):
+//   - Works identically across ANY world extent (`64m .. 8,000m+`) using `TerrainSpec` + `cmap_hi` (`max_h`, `min_lip`)!
+//   - Quarter-res strictly conservative cone pre-pass (`tw_trace_cone`) -> ZERO 4x4 blocky ridge cutouts
+//   - Full-res MVT-accelerated `loop 128` march + 5-step binary bisection (`tw_trace_from`) -> ZERO sky leaks or ridge jaggies
+//   - Soft penumbra terrain sun shadow (`tw_sun_shadow`) & seamless horizon dissolve (`tw_horizon_dissolve`)
+use "geometry.entpkg";
+use "terrain_math.ent";
+
+/// Quarter-Res Provably Conservative Cone Pre-Pass (`tw_trace_cone`) for ANY `world_half` and resolution!
+/// Outputs safe start distance `t_safe` (or `max_t + 60.0` when provably clear sky).
+fn tw_trace_cone(ro: Vec3, rd: Vec3, max_t: Float, cone_k: Float, cmap: Grid<Vec4>, cmap_hi: Grid<Vec4>, spec: TerrainSpec) -> Float {
+    if ro.y > spec.water_level + 0.2 && rd.y > 0.62 {
+        return max_t + 60.0;
+    }
+    let rd_xz = max(length(rd.xz), 0.001);
+    let r_n = max(spec.r_near * 0.98, 1.0);
+    let r_f = max(spec.r_far * 0.98, 4.0);
+    let cap_loc = clamp(spec.cell_m * 3.8, 1.2, 16.0);
+    let ceil_y = spec.max_height + 8.0;
+
+    let res = loop 96 with st = vec2(0.08, -1.0) {
+        if st.y >= 0.0 || st.y < -1.5 || st.x >= max_t {
+            st
+        } else {
+            let p = ro + rd * st.x;
+            let cone_r = max(cone_k * st.x + max(spec.cell_m * 0.12, 0.12), 0.16);
+            if p.y - cone_r > ceil_y && rd.y > 0.010 {
+                vec2(max_t + 60.0, -2.0)
+            } else if p.y < spec.min_height && rd.y < -0.01 {
+                vec2(max(st.x - 0.5, 0.08), 1.0)
+            } else {
+                let hi = tw_sample_hi(cmap_hi, p.xz, spec.world_half);
+                let p_lo = p.y - cone_r;
+                if p_lo > hi.y + 0.3 && cone_r < r_f * 0.85 {
+                    let d_hor = max(r_f - cone_r, 0.0) / (rd_xz + cone_k);
+                    let d_vrt = if rd.y < cone_k { max(p_lo - hi.y, 0.0) / max(cone_k - rd.y, 0.001) } else { r_f };
+                    let leap = min(d_hor, min(d_vrt, r_f));
+                    vec2(st.x + max(leap, 0.12), -1.0)
+                } else if p_lo > hi.x + 0.2 && cone_r < r_n * 0.80 {
+                    let d_hor = max(r_n - cone_r, 0.0) / (rd_xz + cone_k);
+                    let d_vrt = if rd.y < cone_k { max(p_lo - hi.x, 0.0) / max(cone_k - rd.y, 0.001) } else { r_n };
+                    let leap = min(d_hor, min(d_vrt, r_n));
+                    vec2(st.x + max(leap, 0.12), -1.0)
+                } else {
+                    let m = tw_sample_map(cmap, p.xz, spec.world_half);
+                    let dh = p.y - m.x;
+                    let d_loc = min(dh * m.z * 0.85, cap_loc);
+                    let d_euc_n = min(dh * hi.z, r_n);
+                    let d_euc_f = min(dh * hi.w, r_f);
+                    let d_safe = max(d_loc, max(d_euc_n, d_euc_f));
+                    if d_safe < cone_r {
+                        let back_pad = cone_r + clamp(st.x * 0.012, 0.22, max(r_n * 0.45, 4.0));
+                        vec2(max(st.x - back_pad, 0.08), 1.0)
+                    } else {
+                        vec2(st.x + max((d_safe - cone_r) * 0.85, 0.12), -1.0)
+                    }
+                }
+            }
+        }
+    };
+    if res.y < -1.5 || (res.x >= max_t && rd.y > 0.004) {
+        return max_t + 60.0;
+    }
+    if res.y < 0.0 {
+        return max(res.x - max(cone_k * res.x + 0.30, r_n * 0.40), 0.08);
+    }
+    return res.x;
+}
+
+/// Full-Res Provably Exact Scale-Invariant Terrain Ray-March (`loop 128` + 5-Step Binary Bisection):
+/// Returns `vec4(t_hit, mat_id, strata_y, mat_blend)` (or `vec4(-1, -1, 0, 0)` on sky miss).
+///   - `mat_id == 2`: flat sand / alluvial valley / dunes / snow-pack
+///   - `mat_id == 3`: steep high-elevation bedrock / mountain cliffs
+///   - `mat_id == 4`: mid-slope scree / stratified rock
+fn tw_trace_from(ro: Vec3, rd: Vec3, t_init: Float, max_t: Float, cmap: Grid<Vec4>, cmap_hi: Grid<Vec4>, spec: TerrainSpec) -> Vec4 {
+    if t_init >= max_t || (ro.y > spec.water_level + 0.2 && rd.y > 0.62) {
+        return vec4(-1.0, -1.0, 0.0, 0.0);
+    }
+    let t0 = max(t_init, 0.08);
+    let rd_xz = max(length(rd.xz), 0.001);
+    let r_n = max(spec.r_near * 0.98, 1.0);
+    let r_f = max(spec.r_far * 0.98, 4.0);
+    let cap_loc = clamp(spec.cell_m * 4.8, 1.6, 20.0);
+    let cap_graz = clamp(spec.cell_m * 4.0, 1.4, 16.0);
+    let flat_open = clamp(r_n * 0.70, 4.0, 48.0);
+    let flat_near = clamp(r_n * 0.28, 2.0, 18.0);
+
+    let res = loop 128 with st = vec4(t0, -1.0, t0, 1.0) {
+        if st.y >= 0.0 || st.y < -1.5 || st.x >= max_t {
+            st
+        } else {
+            let p = ro + rd * st.x;
+            if p.y > spec.max_height && rd.y > 0.003 {
+                vec4(max_t, -2.0, 0.0, 0.0)
+            } else if p.y < spec.min_height && rd.y < -0.01 {
+                vec4(st.x, 2.0, p.y, 0.0)
+            } else {
+                let hi = tw_sample_hi(cmap_hi, p.xz, spec.world_half);
+                if p.y > hi.y + 0.45 {
+                    let d_hor = r_f / rd_xz;
+                    let d_vrt = if rd.y < -0.0001 { (p.y - hi.y) / (0.0 - rd.y) } else { r_f };
+                    let leap = min(d_hor, min(d_vrt, r_f));
+                    vec4(st.x + max(leap, 0.12), -1.0, st.x, max(leap, 1.0))
+                } else if p.y > hi.x + 0.25 {
+                    let d_hor = r_n / rd_xz;
+                    let d_vrt = if rd.y < -0.0001 { (p.y - hi.x) / (0.0 - rd.y) } else { r_n };
+                    let leap = min(d_hor, min(d_vrt, r_n));
+                    vec4(st.x + max(leap, 0.12), -1.0, st.x, max(leap, 0.5))
+                } else {
+                    let m = tw_sample_map(cmap, p.xz, spec.world_half);
+                    let macro_h = m.x;
+                    let mat_b = m.y;
+                    let lip = m.z;
+                    let bio_p = m.w;
+                    let dh = p.y - macro_h;
+                    let d_raw = dh * lip;
+                    let eps = max(0.0016 * st.x, max(spec.cell_m * 0.005, 0.006));
+                    if d_raw < eps {
+                        let is_flat = (p.y < spec.water_level + 1.15 && lip > 0.64) || bio_p > 0.36;
+                        let mat_t = if is_flat { 2 } else if mat_b > 0.35 || p.y > spec.water_level + 4.2 { 3 } else { 4 };
+                        if d_raw < 0.0 && st.w > 0.0 && st.x > st.z + 0.03 {
+                            vec4(st.x, float(mat_t) + 16.0, st.z, 0.0)
+                        } else {
+                            vec4(st.x, float(mat_t), p.y + p.x * 0.055 - p.z * 0.042, mat_b)
+                        }
+                    } else {
+                        let d_loc = min(d_raw * 0.88, cap_loc);
+                        let d_lip_n = min(dh * hi.z, r_n);
+                        let d_lip_f = min(dh * hi.w, r_f);
+                        let d_euc = max(d_loc, max(d_lip_n, d_lip_f));
+                        let d_graz = if st.x > max(spec.cell_m * 8.0, 10.0) && d_raw > eps * 1.05 {
+                            min(min(st.x * 0.022, max(d_raw * 2.8, 0.22)), cap_graz)
+                        } else {
+                            0.0
+                        };
+                        let d_flat = if lip > 0.70 && dh > 0.03 {
+                            let fcap = if hi.z > 0.56 { flat_open } else { flat_near };
+                            if rd.y < -0.001 {
+                                min(dh / max(0.0 - rd.y + 0.14, 0.15), fcap)
+                            } else {
+                                min(max(d_euc, dh * 2.6 + 0.45), fcap)
+                            }
+                        } else {
+                            0.0
+                        };
+                        let step_d = max(max(d_euc, max(d_graz, d_flat)), eps * 0.95);
+                        vec4(st.x + max(step_d, 0.008), -1.0, st.x, d_raw)
+                    }
+                }
+            }
+        }
+    };
+    if res.y < 0.0 {
+        return vec4(-1.0, -1.0, 0.0, 0.0);
+    }
+    if res.y >= 15.5 {
+        let br = loop 5 with b = vec2(res.z, res.x) {
+            let tm = 0.5 * (b.x + b.y);
+            let pm = ro + rd * tm;
+            let hm = tw_sample_map(cmap, pm.xz, spec.world_half).x;
+            if pm.y > hm { vec2(tm, b.y) } else { vec2(b.x, tm) }
+        };
+        let t_bis = 0.5 * (br.x + br.y);
+        let p_bis = ro + rd * t_bis;
+        let mb = tw_sample_map(cmap, p_bis.xz, spec.world_half);
+        let is_f = (p_bis.y < spec.water_level + 1.15 && mb.z > 0.64) || mb.w > 0.36;
+        let mat_b = if is_f { 2 } else if mb.y > 0.35 || p_bis.y > spec.water_level + 4.2 { 3 } else { 4 };
+        return vec4(t_bis, float(mat_b), p_bis.y + p_bis.x * 0.055 - p_bis.z * 0.042, mb.y);
+    }
+    return res;
+}
+
+/// Fast 16-Step Soft Penumbra Terrain Sun Shadow accelerated by `cmap_hi` for ANY world scale.
+fn tw_sun_shadow(ro: Vec3, sun_dir: Vec3, max_t: Float, cmap: Grid<Vec4>, cmap_hi: Grid<Vec4>, spec: TerrainSpec) -> Float {
+    let r_n = max(spec.r_near * 0.95, 1.0);
+    let r_f = max(spec.r_far * 0.95, 4.0);
+    let res = loop 16 with st = vec3(max(spec.cell_m * 0.25, 0.24), 1.0, 0.0) {
+        if st.z > 0.5 || st.x >= max_t || st.y < 0.015 {
+            st
+        } else {
+            let p = ro + sun_dir * st.x;
+            if p.y > spec.max_height && sun_dir.y > 0.0 {
+                vec3(max_t, st.y, 1.0)
+            } else {
+                let hi = tw_sample_hi(cmap_hi, p.xz, spec.world_half);
+                if p.y > hi.y + 0.5 {
+                    vec3(st.x + min(r_f, max_t - st.x), st.y, 0.0)
+                } else {
+                    let m = tw_sample_map(cmap, p.xz, spec.world_half);
+                    let h = (p.y - m.x) * m.z;
+                    let eps_sh = max(0.02, st.x * 0.0048);
+                    if h < eps_sh {
+                        vec3(st.x, 0.0, 1.0)
+                    } else {
+                        let vis = min(st.y, clamp(8.5 * h / max(st.x, 0.25), 0.0, 1.0));
+                        let step_s = clamp(max(h * 0.94, min((p.y - m.x) * hi.z, r_n)), 0.25, r_n);
+                        vec3(st.x + step_s, vis, 0.0)
+                    }
+                }
+            }
+        }
+    };
+    return clamp(res.y * res.y * (3.0 - 2.0 * res.y), 0.0, 1.0);
+}
+
+/// Zero-leak dry horizon fallback for downward/level rays clearing `trace_max`.
+fn tw_horizon_fallback(hit_raw: Vec4, eye_y: Float, rd_y: Float, trace_max: Float, far: Float, water_level: Float) -> Vec4 {
+    return if hit_raw.x <= 0.0 && eye_y > water_level + 0.02 && rd_y <= 0.001 && trace_max >= far - 75.0 {
+        vec4(min(trace_max, far - 6.0), 2.0, 0.0, 0.0)
+    } else {
+        hit_raw
+    };
+}
+
+/// Seamless 100% atmospheric horizon dissolve (`fade_start .. fade_end`) eliminating far-clipping seams.
+fn tw_horizon_dissolve(col: Vec3, hor_col: Vec3, dist: Float, fade_start: Float, fade_end: Float) -> Vec3 {
+    let w = smoothstep(fade_start, fade_end, dist);
+    return mix(col, hor_col, w);
+}
+
+/// Drop-In Quarter-Res Conservative Cone Pre-Pass Kernel (`terrain_world.cone_prepass@1`).
+kernel terrain_world.cone_prepass@1 {
+    requires { field.read; field.write; }
+    input cmap: Grid<Vec4>;
+    input cmap_hi: Grid<Vec4>;
+    input spec_in: Rows<TerrainSpec>;
+    input lens_in: Rows<Lens>;
+    param cone_k: Float = 0.0125;
+    param max_t_override: Float = 0.0;
+    output result: Grid<Float>;
+    compute {
+        let q = coord();
+        let ext = max(domain(), vec2(1.0, 1.0));
+        let spec = at(spec_in, 0);
+        let l = at(lens_in, 0);
+        let rd = ray(l, q, ext);
+        let mt = if max_t_override > 1.0 { max_t_override } else { spec.max_trace };
+        return tw_trace_cone(l.eye, rd, mt, cone_k, cmap, cmap_hi, spec);
+    }
+}
+
+/// Drop-In Full-Res Terrain Primary Ray-Trace Kernel accelerated by `cone_prepass` (`terrain_world.trace@1`).
+kernel terrain_world.trace@1 {
+    requires { field.read; field.write; }
+    input pre_t: Grid<Float>;
+    input cmap: Grid<Vec4>;
+    input cmap_hi: Grid<Vec4>;
+    input spec_in: Rows<TerrainSpec>;
+    input lens_in: Rows<Lens>;
+    param max_t_override: Float = 0.0;
+    output hit: Grid<Vec4>;
+    output normal: Grid<Vec3>;
+    compute {
+        let q = coord();
+        let ext = max(domain(), vec2(1.0, 1.0));
+        let spec = at(spec_in, 0);
+        let l = at(lens_in, 0);
+        let rd = ray(l, q, ext);
+        let mt = if max_t_override > 1.0 { max_t_override } else { spec.max_trace };
+
+        let pre_sz = size(pre_t);
+        let pre_max = max(pre_sz - vec2(1.0, 1.0), vec2(0.0, 0.0));
+        let pf = (q + vec2(0.5, 0.5)) / ext * pre_sz - vec2(0.5, 0.5);
+        let p0 = floor(pf);
+        let t00 = at(pre_t, clamp(p0, vec2(0.0, 0.0), pre_max));
+        let t10 = at(pre_t, clamp(p0 + vec2(1.0, 0.0), vec2(0.0, 0.0), pre_max));
+        let t01 = at(pre_t, clamp(p0 + vec2(0.0, 1.0), vec2(0.0, 0.0), pre_max));
+        let t11 = at(pre_t, clamp(p0 + vec2(1.0, 1.0), vec2(0.0, 0.0), pre_max));
+        let t_pre = min(min(t00, t10), min(t01, t11));
+
+        let h_raw = if t_pre >= mt {
+            vec4(-1.0, -1.0, 0.0, 0.0)
+        } else {
+            tw_trace_from(l.eye, rd, max(t_pre, 0.08), mt, cmap, cmap_hi, spec)
+        };
+        let h_fin = tw_horizon_fallback(h_raw, l.eye.y, rd.y, mt, mt + 60.0, spec.water_level);
+        let n_fin = if h_fin.x > 0.0 {
+            tw_map_normal(cmap, l.eye + rd * h_fin.x, h_fin.x, spec.world_half)
+        } else {
+            vec3(0.0, 1.0, 0.0)
+        };
+        return { hit: h_fin, normal: n_fin };
+    }
+}
