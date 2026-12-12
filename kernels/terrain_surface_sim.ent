@@ -136,7 +136,7 @@ kernel terrain_world.surface_sim_step@1 {
         let g_h = m.x;
         let g_lip = m.z;
         let is_wet = g_h < water_level + 0.035;
-        let is_dry_track = g_h >= water_level - 0.055 && g_lip > 0.54;
+        let is_dry_track = g_h >= water_level - 0.055 && g_lip > 0.46;
 
         // Smooth edge absorption mask near outer 12% of the rolling window so waves never reflect off the window border!
         let uv_l = (q + vec2(0.5, 0.5)) / max(sz, vec2(1.0, 1.0));
@@ -175,64 +175,79 @@ kernel terrain_world.surface_sim_step@1 {
             0.0
         };
 
-        // 2. Actor Interaction: Wading V-Wakes, Splash Rings & Alternating Boot Footprints / Roll Trenches!
-        let fwd = vec2(sin(act.yaw), cos(act.yaw));
-        let right = vec2(cos(act.yaw), 0.0 - sin(act.yaw));
-        let rad = max(act.radius, 0.14);
-        let d_actor = length(p_xz - act.pos.xz);
-        let d_seg = tw_seg_dist2(p_xz, st.prev_pos.xz, act.pos.xz);
+        // 2. Multi-Actor Interaction (`0..min(count(actor_in), 8)`):
+        //    Actor 0 anchors the rolling window + swept trail; ALL actors (Heroine, Giant Boss paws, Roar shockwaves, pack creatures!)
+        //    physically inject shallow-water waves, concentric splash rings, footprints/pawprints & shoreline wake foam!
+        let n_act = min(count(actor_in), 8);
+        let imp_acc = loop 8 with acc = vec3(0.0, 0.0, 0.0) until index() >= n_act {
+            let ai = index();
+            let a = at(actor_in, ai);
+            let a_rad = max(a.radius, 0.14);
+            let a_d = length(p_xz - a.pos.xz);
+            if a_d >= a_rad * 6.0 {
+                acc
+            } else {
+                let a_fwd = vec2(sin(a.yaw), cos(a.yaw));
+                let a_rgt = vec2(cos(a.yaw), 0.0 - sin(a.yaw));
+                let a_seg = if ai == 0 { tw_seg_dist2(p_xz, st.prev_pos.xz, a.pos.xz) } else { a_d };
 
-        // Wading bow-wave dipole + concentric landing/roll splash impulse
-        let wade_imp = if is_wet && (act.grounded != 0 || act.impact > 0.08) && d_actor < rad * 6.0 {
-            let spd_w = clamp(act.speed * 0.34, 0.0, 1.0);
-            let bow_d = length(p_xz - (act.pos.xz + fwd * (rad * 0.65)));
-            let aft_d = length(p_xz - (act.pos.xz - fwd * (rad * 0.55)));
-            let dipole = (exp(0.0 - pow(bow_d / (rad * 1.15), 2.0)) * 0.30
-                        - exp(0.0 - pow(aft_d / (rad * 1.25), 2.0)) * 0.24) * spd_w;
-            let step_pulse = exp(0.0 - pow(d_seg / (rad * 1.05), 2.0)) * sin(act.walk_phase * 2.0) * 0.16 * spd_w;
-            let ring_r = rad * 1.9;
-            let splash = (cos(clamp(d_actor / ring_r, 0.0, 1.0) * 3.14159) * 0.52)
-                * exp(0.0 - pow(d_actor / (rad * 2.4), 2.0)) * clamp(act.impact, 0.0, 1.5);
-            dipole + step_pulse + splash
-        } else {
-            0.0
+                let w_add = if is_wet && (a.grounded != 0 || a.impact > 0.08) {
+                    let spd_w = clamp(a.speed * 0.34, 0.0, 1.0);
+                    let bow_d = length(p_xz - (a.pos.xz + a_fwd * (a_rad * 0.65)));
+                    let aft_d = length(p_xz - (a.pos.xz - a_fwd * (a_rad * 0.55)));
+                    let dipole = (exp(0.0 - pow(bow_d / (a_rad * 1.15), 2.0)) * 0.30
+                                - exp(0.0 - pow(aft_d / (a_rad * 1.25), 2.0)) * 0.24) * spd_w;
+                    let step_p = exp(0.0 - pow(a_seg / (a_rad * 1.05), 2.0)) * sin(a.walk_phase * 2.0) * 0.16 * spd_w;
+                    let ring_r = a_rad * 1.9;
+                    let splash = (cos(clamp(a_d / ring_r, 0.0, 1.0) * 3.14159) * 0.52)
+                        * exp(0.0 - pow(a_d / (a_rad * 2.4), 2.0)) * clamp(a.impact, 0.0, 1.5);
+                    dipole + step_p + splash
+                } else { 0.0 };
+
+                let t_add = if is_dry_track && (a.grounded != 0 || a.impact > 0.12) && a_d < a_rad * 5.0 {
+                    if ai == 0 {
+                        // Crisp 3A discrete dual-lobe boot print stamped tightly at foot-plant peak (`0.84..0.99` -> zero drag smear!)
+                        let ph_s = sin(a.walk_phase);
+                        let l_w = smoothstep(0.84, 0.99, ph_s) * clamp(a.speed * 0.95, 0.0, 1.0);
+                        let r_w = smoothstep(0.84, 0.99, 0.0 - ph_s) * clamp(a.speed * 0.95, 0.0, 1.0);
+                        let stand_w = if a.grounded != 0 && a.speed <= 0.15 { 0.48 } else { 0.0 };
+                        let stride_r = clamp(a.speed * 0.032, 0.03, 0.14);
+                        let fl_c = a.pos.xz - a_rgt * 0.14 + a_fwd * (stride_r * ph_s);
+                        let fr_c = a.pos.xz + a_rgt * 0.14 - a_fwd * (stride_r * ph_s);
+                        let rel_l = p_xz - fl_c;
+                        let rel_r = p_xz - fr_c;
+                        let lx = dot(rel_l, a_rgt);
+                        let ly = dot(rel_l, a_fwd);
+                        let rx = dot(rel_r, a_rgt);
+                        let ry = dot(rel_r, a_fwd);
+                        // Slight natural 8-deg toe-out (`0.14 rad`) + distinct forefoot (`+0.075m`) & heel (`-0.075m`) pads!
+                        let bl_fore = smoothstep(1.0, 0.22, length(vec2((lx + 0.012) / (a_rad * 0.34), (ly - 0.068) / (a_rad * 0.44))));
+                        let bl_heel = smoothstep(1.0, 0.22, length(vec2((lx - 0.008) / (a_rad * 0.26), (ly + 0.072) / (a_rad * 0.34))));
+                        let br_fore = smoothstep(1.0, 0.22, length(vec2((rx - 0.012) / (a_rad * 0.34), (ry - 0.068) / (a_rad * 0.44))));
+                        let br_heel = smoothstep(1.0, 0.22, length(vec2((rx + 0.008) / (a_rad * 0.26), (ry + 0.072) / (a_rad * 0.34))));
+                        let boot_l = max(bl_fore, bl_heel * 0.92) * max(l_w, stand_w);
+                        let boot_r = max(br_fore, br_heel * 0.92) * max(r_w, stand_w);
+                        let roll_tr = smoothstep(a_rad * 1.45, a_rad * 0.32, a_seg) * clamp(a.impact * 1.15, 0.0, 1.0);
+                        max(max(boot_l, boot_r), roll_tr)
+                    } else {
+                        // Heavy quadruped paw / impact crater imprint on dry/damp sand!
+                        smoothstep(a_rad * 1.15, a_rad * 0.28, a_d) * clamp(0.46 + a.impact * 0.55, 0.0, 1.0)
+                    }
+                } else { 0.0 };
+
+                let f_add = if is_wet && a_d < a_rad * 5.0 {
+                    smoothstep(a_rad * 1.55, a_rad * 0.25, a_seg) * clamp(a.speed * 0.45 + a.impact * 0.95, 0.0, 1.0)
+                } else { 0.0 };
+
+                vec3(acc.x + w_add, max(acc.y, t_add), max(acc.z, f_add))
+            }
         };
-        let h_out = clamp(h_next + wade_imp, -0.92, 0.92);
-
-        // Persistent alternating left/right boot footprints + wide combat-roll/landing trench on dry/damp ground!
+        let h_out = clamp(h_next + imp_acc.x, -0.92, 0.92);
         let track_prev = s_c.z * clamp(track_decay, 0.98, 0.9999) * win_mask;
-        let track_stamp = if is_dry_track && (act.grounded != 0 || act.impact > 0.12) && d_actor < rad * 5.0 {
-            let ph_s = sin(act.walk_phase);
-            // Stamp crisp discrete bootprints at foot-plant peaks (prevents elongated drag streaks while sprinting!)
-            let l_w = smoothstep(0.66, 0.96, ph_s) * clamp(act.speed * 0.72, 0.0, 1.0);
-            let r_w = smoothstep(0.66, 0.96, 0.0 - ph_s) * clamp(act.speed * 0.72, 0.0, 1.0);
-            let stand_w = if act.grounded != 0 && act.speed <= 0.15 { 0.42 } else { 0.0 };
-
-            let fl_c = act.pos.xz - right * 0.13 + fwd * (0.06 * ph_s);
-            let fr_c = act.pos.xz + right * 0.13 - fwd * (0.06 * ph_s);
-            let rel_l = p_xz - fl_c;
-            let rel_r = p_xz - fr_c;
-            let dl_uv = vec2(dot(rel_l, right) / (rad * 0.44), dot(rel_l, fwd) / (rad * 0.76));
-            let dr_uv = vec2(dot(rel_r, right) / (rad * 0.44), dot(rel_r, fwd) / (rad * 0.76));
-            let boot_l = smoothstep(1.0, 0.25, length(dl_uv)) * max(l_w, stand_w);
-            let boot_r = smoothstep(1.0, 0.25, length(dr_uv)) * max(r_w, stand_w);
-            let roll_trench = smoothstep(rad * 1.45, rad * 0.35, d_seg) * clamp(act.impact * 1.1, 0.0, 1.0);
-            max(max(boot_l, boot_r), roll_trench)
-        } else {
-            0.0
-        };
-        let track_out = clamp(max(track_prev, track_stamp), 0.0, 1.0);
-
-        // Transient white splash foam & wet wading wake
+        let track_out = clamp(max(track_prev, imp_acc.y), 0.0, 1.0);
         let foam_prev = s_c.w * clamp(foam_decay, 0.80, 0.995) * win_mask;
-        let foam_add = if is_wet && d_actor < rad * 5.0 {
-            let wake_f = smoothstep(rad * 1.55, rad * 0.25, d_seg) * clamp(act.speed * 0.45 + act.impact * 0.95, 0.0, 1.0);
-            let crest_f = smoothstep(0.18, 0.55, abs(h_out - h_c)) * 0.42;
-            max(wake_f, crest_f)
-        } else {
-            0.0
-        };
-        let foam_out = clamp(max(foam_prev, foam_add), 0.0, 1.0);
+        let crest_f = if is_wet { smoothstep(0.18, 0.55, abs(h_out - h_c)) * 0.42 } else { 0.0 };
+        let foam_out = clamp(max(foam_prev, max(imp_acc.z, crest_f)), 0.0, 1.0);
 
         return vec4(h_out, h_c, track_out, foam_out);
     }
@@ -262,11 +277,11 @@ fn tw_sample_ground_tracks(sim_grid: Grid<Vec4 as f16>, st: SurfaceSimState, wor
     let sz = size(sim_grid);
     let px = rel * sz - vec2(0.5, 0.5);
     let t0 = at_linear(sim_grid, px).z;
-    if t0 <= 0.004 {
-        return vec4(0.0, 0.0, 0.0, 0.0);
-    }
     let tx = at_linear(sim_grid, px + vec2(1.0, 0.0)).z - at_linear(sim_grid, px - vec2(1.0, 0.0)).z;
     let tz = at_linear(sim_grid, px + vec2(0.0, 1.0)).z - at_linear(sim_grid, px - vec2(0.0, 1.0)).z;
+    if t0 <= 0.001 && abs(tx) + abs(tz) <= 0.002 {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
     let fade = smoothstep(0.02, 0.14, min(min(rel.x, 1.0 - rel.x), min(rel.y, 1.0 - rel.y)));
-    return vec4(t0 * fade, tx * fade, tz * fade, smoothstep(0.08, 0.45, t0) * fade);
+    return vec4(t0 * fade, tx * fade, tz * fade, smoothstep(0.06, 0.42, t0) * fade);
 }
